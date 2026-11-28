@@ -1,21 +1,28 @@
 /**
- * Player-facing Memory API for the court rebounder (WGIF Memory, SPEC §10 DRAFT).
+ * Player-facing Memory API for the court rebounder (WGIF Memory, SPEC §10 DRAFT),
+ * plus the SaveStore where §10 saves live.
  *
- * This module defines the API the player uses to save and restore the
- * rebounder's memory, and a stub implementation that holds the memory in
- * memory. It does NOT store anything — Dee's IndexedDB layer owns storage
- * (it calls `onClose` to get the save JSON and `onOpen` to hand one back) —
- * and it NEVER executes code from a save: a save is parsed as JSON data
- * and validated against the §10 schema before anything is applied, and a
- * bad save changes nothing (atomic, fail-closed).
+ * The Memory API is what the player uses to save and restore the rebounder's
+ * memory, the game's scores and the player's progress. `createMemoryApi`
+ * holds that state in memory; `snapshot()` serializes it into a §10 save
+ * document (plain JSON) and `restore()` validates a document first and
+ * applies it atomically. It NEVER executes code from a save: a save is
+ * parsed as JSON data and validated against the §10 schema before anything
+ * is applied, and a bad save changes nothing (atomic, fail-closed).
  *
- * The stub applies only the rebounder memory. Scores, object positions
- * and player progress are validated on restore (so a malformed one
- * rejects the whole save) but not yet applied — wiring those into the
- * runtime is a future step. Wiring this API into `main.ts` (calling
- * `recordShot` on each shot, `onClose` on world close, `onOpen` on
- * world open, and passing `learnedHome` to the rebounder agent) is also
- * a future step, once Dee's storage layer lands.
+ * The SaveStore is where saves live, keyed to the world hash. This file
+ * ships only an in-memory store (`memorySaveStore`, via `openSaveStore`),
+ * so the tests can run; Dee's IndexedDB store plugs in behind the same
+ * `SaveStore` interface — its contract is written on the interface, below.
+ *
+ * Scores and player progress ARE applied on restore (they are part of the
+ * API's state, not just validated): `recordShot` updates the player's
+ * cumulative makes/attempts, `setScores`/`setPlayer` take the game's
+ * scores from the runtime, and `restore` returns the applied scores and
+ * player progress so the caller can put them back into the runtime.
+ * Object positions are still validated but not applied here — the existing
+ * WorldSaver already carries them (GameState), and applying them from a
+ * §10 save is a future step.
  */
 import {
   createMemory,
@@ -52,24 +59,125 @@ export interface SaveDocument {
 
 /** The §10 slot cap, in raw JSON bytes (and at most 32 top-level keys). */
 export const SAVE_SLOT_BYTES = 65_536;
+/** All slots for one world together must fit this many raw JSON bytes. */
+export const SAVE_WORLD_BYTES = 262_144;
 export const SAVE_MAX_KEYS = 32;
+/** The slot the player uses when the person has not picked one. The reference player offers three. */
+export const DEFAULT_SLOT = 'slot-1';
 
-export type RestoreResult = { ok: true; layersChanged: boolean } | { ok: false; reason: string };
+/**
+ * Where §10 saves live, keyed to the world hash. A slot is one save.
+ *
+ * CONTRACT (Dee: code the IndexedDB version against this):
+ * - The key is the §10 world hash (the base hash, `doc.signingHash` — the
+ *   SHA-256 of the canonical base view, which excludes layers); a slot is
+ *   one save, named by a short id (the reference player uses `slot-1`…`slot-3`).
+ * - `put` is atomic and validates. It MUST reject (throw) when the JSON is
+ *   not valid, when `format` is not `"wgif-save"`, when `version` is not
+ *   `1`, when the document's `world.hash` is not the key it is stored
+ *   under, when the raw JSON UTF-8 byte length exceeds the 64 KiB slot
+ *   cap, when the top-level key count exceeds 32, or when storing it
+ *   would push that world's total over 256 KiB. A rejected put stores
+ *   nothing: a previous save in that slot, if any, is left untouched.
+ *   Use `checkSaveEnvelope` for the envelope part; the per-world total is
+ *   the store's own accounting.
+ * - `get` returns the stored JSON string exactly as put (the store never
+ *   rewrites it), or null when the slot is empty.
+ * - `list` returns the slot ids that have a save for this world.
+ * - `delete` removes the slot; deleting an empty slot is a no-op.
+ * - All methods are async (the IndexedDB version is). A store never
+ *   rejects except for a rejected put (above); a read that cannot reach
+ *   its backing is null / an empty list, never a throw.
+ */
+export interface SaveStore {
+  list(worldHash: string): Promise<string[]>;
+  get(worldHash: string, slot: string): Promise<string | null>;
+  put(worldHash: string, slot: string, json: string): Promise<void>;
+  delete(worldHash: string, slot: string): Promise<void>;
+}
+
+/** Checks a §10 save's envelope: valid JSON, the right format/version, bound to this world, inside the slot caps. The store's `put` (and Dee's) uses this; the Memory API validates the full document on top. */
+export function checkSaveEnvelope(json: string, worldHash: string): { ok: true } | { ok: false; reason: string } {
+  if (new TextEncoder().encode(json).length > SAVE_SLOT_BYTES) return { ok: false, reason: 'save is over the 64 KiB slot cap' };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json) as unknown;
+  } catch {
+    return { ok: false, reason: 'save is not valid JSON' };
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ok: false, reason: 'save is not a JSON object' };
+  const o = raw as Record<string, unknown>;
+  if (Object.keys(o).length > SAVE_MAX_KEYS) return { ok: false, reason: 'save has more than 32 top-level keys' };
+  if (o['format'] !== 'wgif-save' || o['version'] !== 1) return { ok: false, reason: 'save has the wrong format or version' };
+  const w = o['world'];
+  if (typeof w !== 'object' || w === null || Array.isArray(w) || typeof (w as Record<string, unknown>)['hash'] !== 'string' || (w as Record<string, unknown>)['hash'] !== worldHash)
+    return { ok: false, reason: 'save does not match this world' };
+  return { ok: true };
+}
+
+/** An in-memory SaveStore, enforcing the same contract as the IndexedDB one will. Forgets on reload. */
+export function memorySaveStore(): SaveStore {
+  const map = new Map<string, string>();
+  const key = (worldHash: string, slot: string): string => `${worldHash}/${slot}`;
+  const worldTotal = (worldHash: string): number => {
+    let total = 0;
+    for (const [k, v] of map) if (k.startsWith(`${worldHash}/`)) total += new TextEncoder().encode(v).length;
+    return total;
+  };
+  return {
+    list: async (worldHash) => {
+      const prefix = `${worldHash}/`;
+      return [...map.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length));
+    },
+    get: async (worldHash, slot) => map.get(key(worldHash, slot)) ?? null,
+    put: async (worldHash, slot, json) => {
+      const checked = checkSaveEnvelope(json, worldHash);
+      if (!checked.ok) throw new Error(checked.reason);
+      const k = key(worldHash, slot);
+      const old = map.get(k);
+      const total = worldTotal(worldHash) - (old === undefined ? 0 : new TextEncoder().encode(old).length) + new TextEncoder().encode(json).length;
+      if (total > SAVE_WORLD_BYTES) throw new Error('saving this would push the world over the 256 KiB total cap');
+      map.set(k, json);
+    },
+    delete: async (worldHash, slot) => void map.delete(key(worldHash, slot)),
+  };
+}
+
+/** The store to use: in-memory for now. Dee extends this to try IndexedDB first (mirroring `openStateStore` in save.ts) with the memory store as the fallback. Never rejects. */
+export async function openSaveStore(): Promise<SaveStore> {
+  return memorySaveStore();
+}
+
+export type RestoreResult =
+  | { ok: true; layersChanged: boolean; scores: Record<string, number>; player: Record<string, number> }
+  | { ok: false; reason: string };
 
 export interface MemoryApi {
   /** The rebounder's current memory (the in-memory model). */
   readonly memory: RebounderMemory;
-  /** True when the memory changed since the last snapshot. */
+  /** The game's scores, as named counters (e.g. `<minigame>.highScore`, `<minigame>.plays`). */
+  readonly scores: Record<string, number>;
+  /** The player's progress, as named counters (`makes`, `attempts` — cumulative, kept in step with the memory). */
+  readonly player: Record<string, number>;
+  /** True when anything changed since the last snapshot. */
   readonly dirty: boolean;
-  /** Records one shot (make/miss) into the memory. */
+  /** Records one shot (make/miss) into the memory, and into the player's cumulative makes/attempts. */
   recordShot(outcome: 'make' | 'miss', shotFrom: Vec3, landedAt: Vec3 | null): void;
+  /** Replaces the game's scores (from the runtime). Only marks dirty when they actually changed. */
+  setScores(scores: Record<string, number>): void;
+  /** Replaces the player's progress counters. Only marks dirty when they actually changed. */
+  setPlayer(player: Record<string, number>): void;
+  /** Forgets the memory, scores and player progress (the "Reset progress" button). The next snapshot is fresh. */
+  reset(): void;
   /** The home the NPC should wait at, given what it has learned. */
   learnedHome(declaredHome: Vec3): Vec3;
-  /** Serializes the current memory into a §10 save document (plain JSON). No storage. */
+  /** Serializes the current memory, scores and player progress into a §10 save document (plain JSON). No storage. */
   snapshot(world: SaveWorld): string;
   /**
    * Validates a save document first; if the whole document is valid (and
-   * binds to this world), applies it atomically. If anything is invalid,
+   * binds to this world), applies it atomically — the memory, the scores
+   * and the player progress — and returns them so the caller can put the
+   * scores and progress back into the runtime. If anything is invalid,
    * changes nothing and returns the reason. `layersChanged` is true when
    * the world's layers differ from the save's (a warning, not a rejection).
    */
@@ -96,6 +204,17 @@ const isFiniteVec3 = (v: unknown): v is Vec3 =>
 
 const isRecordOfNumbers = (v: unknown): v is Record<string, number> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v as Record<string, unknown>).every((n) => typeof n === 'number' && Number.isFinite(n));
+
+const sameRecord = (a: Record<string, number>, b: Record<string, number>): boolean => {
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return ka.length === kb.length && ka.every((k) => a[k] === b[k]);
+};
+
+const cleanRecord = (r: Record<string, number>): Record<string, number> => {
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(r)) if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  return out;
+};
 
 /** Validates a §10 save document (shape, caps, binding, memory) without applying it. Returns the parsed document, or a reason. */
 function validateSave(json: string, world: SaveWorld): { ok: true; doc: SaveDocument; layersChanged: boolean } | { ok: false; reason: string } {
@@ -124,7 +243,7 @@ function validateSave(json: string, world: SaveWorld): { ok: true; doc: SaveDocu
   if (typeof state !== 'object' || state === null || Array.isArray(state)) return { ok: false, reason: 'save state is not an object' };
   const s = state as Record<string, unknown>;
   if (Object.keys(s).some((k) => !['npc', 'scores', 'objects', 'player'].includes(k))) return { ok: false, reason: 'save state has an unknown section' };
-  // The NPC memory: validated by its own parser (never coerced), and this stub only knows the rebounder.
+  // The NPC memory: validated by its own parser (never coerced), and this API only knows the rebounder.
   if (s['npc'] !== undefined) {
     const npc = s['npc'];
     if (typeof npc !== 'object' || npc === null || Array.isArray(npc)) return { ok: false, reason: 'save npc section is not an object' };
@@ -144,27 +263,60 @@ function validateSave(json: string, world: SaveWorld): { ok: true; doc: SaveDocu
 
 export function createMemoryApi(seed: number, bounds: CourtBounds): MemoryApi {
   let memory: RebounderMemory = createMemory(seed);
+  let scores: Record<string, number> = {};
+  let player: Record<string, number> = {};
   let dirty = false;
   const api: MemoryApi = {
     get memory() {
       return memory;
+    },
+    get scores() {
+      return { ...scores };
+    },
+    get player() {
+      return { ...player };
     },
     get dirty() {
       return dirty;
     },
     recordShot(outcome, shotFrom, landedAt) {
       memory = aiRecordShot(memory, outcome, shotFrom, landedAt, bounds);
+      // The player's progress is the same shots, as their own counters (kept in step with the memory).
+      player = { ...player, makes: (player['makes'] ?? 0) + (outcome === 'make' ? 1 : 0), attempts: (player['attempts'] ?? 0) + 1 };
       dirty = true;
+    },
+    setScores(next) {
+      const cleaned = cleanRecord(next);
+      if (!sameRecord(scores, cleaned)) {
+        scores = cleaned;
+        dirty = true;
+      }
+    },
+    setPlayer(next) {
+      const cleaned = cleanRecord(next);
+      if (!sameRecord(player, cleaned)) {
+        player = cleaned;
+        dirty = true;
+      }
+    },
+    reset() {
+      memory = createMemory(seed);
+      scores = {};
+      player = {};
+      dirty = false;
     },
     learnedHome(declaredHome) {
       return aiLearnedHome(memory, declaredHome, bounds);
     },
     snapshot(world) {
+      const state: SaveDocument['state'] = { npc: { rebounder: toSerializedMemory(memory) } };
+      if (Object.keys(scores).length > 0) state.scores = { ...scores };
+      if (Object.keys(player).length > 0) state.player = { ...player };
       const doc: SaveDocument = {
         format: 'wgif-save',
         version: 1,
         world: { hash: world.hash, id: world.id, layers: world.layers.map((l) => ({ ...l })) },
-        state: { npc: { rebounder: toSerializedMemory(memory) } },
+        state,
         updated: new Date().toISOString(),
       };
       dirty = false;
@@ -179,14 +331,16 @@ export function createMemoryApi(seed: number, bounds: CourtBounds): MemoryApi {
         const parsed = parseMemory(JSON.stringify(rebounder));
         if (parsed !== null) memory = parsed;
       }
+      scores = checked.doc.state.scores !== undefined ? { ...checked.doc.state.scores } : {};
+      player = checked.doc.state.player !== undefined ? { ...checked.doc.state.player } : {};
       dirty = false;
-      return { ok: true, layersChanged: checked.layersChanged };
+      return { ok: true, layersChanged: checked.layersChanged, scores: { ...scores }, player: { ...player } };
     },
     onClose(world) {
       return dirty ? api.snapshot(world) : null;
     },
     onOpen(json, world) {
-      if (json === null) return { ok: true, layersChanged: false };
+      if (json === null) return { ok: true, layersChanged: false, scores: {}, player: {} };
       return api.restore(json, world);
     },
   };
