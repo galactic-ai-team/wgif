@@ -425,7 +425,6 @@ describe('WGIF Memory wiring (SPEC §10): shots reach the memory, and a save rou
   /** The main.ts onFrame logic, in miniature: poll the ball's shot state until its outcome is known, then record it once. A shot the NPC picks up is cleared by the runtime, so the in-flight shot's origin is remembered and a clear without scoring counts as a miss. */
   async function playShot(runtime: WorldRuntime, npc: RebounderAgent, memory: ReturnType<typeof createMemoryApi>): Promise<'make' | 'miss'> {
     let recorded: 'make' | 'miss' | null = null;
-    let lastAt: number | null = null;
     let pending: { releasedAt: number; from: Vec3 } | null = null;
     const t0 = runtime.time;
     while (runtime.time - t0 < 15) {
@@ -433,32 +432,25 @@ describe('WGIF Memory wiring (SPEC §10): shots reach the memory, and a save rou
       const ballId = runtime.shootout?.def.ball ?? runtime.objects.keys().next().value;
       const ball = ballId ? runtime.objects.get(ballId) : undefined;
       const shot = ballId ? runtime.shotState(ballId) : null;
-      if (shot && shot.releasedAt !== lastAt) {
+      if (shot) {
         if (shot.scored) {
-          lastAt = shot.releasedAt;
-          pending = null;
           recorded = 'make';
           memory.recordShot('make', shot.from, null);
           break;
         } else if (shot.done) {
-          lastAt = shot.releasedAt;
-          pending = null;
           recorded = 'miss';
           memory.recordShot('miss', shot.from, ball ? [...ball.body.pos] : null);
           break;
         } else {
           if (pending && pending.releasedAt !== shot.releasedAt) {
-            lastAt = pending.releasedAt;
             recorded = 'miss';
             memory.recordShot('miss', pending.from, null);
             break;
           }
           pending = { releasedAt: shot.releasedAt, from: shot.from };
         }
-      } else if (!shot && pending && pending.releasedAt !== lastAt) {
-        lastAt = pending.releasedAt;
+      } else if (!shot && pending) {
         const from = pending.from;
-        pending = null;
         recorded = 'miss';
         memory.recordShot('miss', from, ball ? [...ball.body.pos] : null);
         break;
