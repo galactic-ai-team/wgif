@@ -306,9 +306,10 @@ original file stays byte-identical.
 A save is a JSON document with `format: "wgif-save"` and a `version`
 (currently `1`). It records:
 
-- `world`: the world it belongs to — `hash` (SHA-256 of the `.wgif` file
-  bytes, lowercase hex) and `id` (the world's manifest `id`). The hash is
-  the binding; the id is a human-readable check.
+- `world`: the world it belongs to — `hash` (the base-world hash, below),
+  `id` (the world's manifest `id`, a human-readable check), and `layers`
+  (the layers present when the save was made, each an `id` plus the
+  SHA-256 of that layer file's bytes).
 - `state`: the delta, in namespaced sections — `objects` (positions of
   named objects, each an `id` plus a `[x, y, z]` triple), `scores` (named
   counters), `npc` (per-purpose NPC memory, each a serialized memory
@@ -316,18 +317,49 @@ A save is a JSON document with `format: "wgif-save"` and a `version`
 - `updated`: an ISO-8601 timestamp of the last write (for display only;
   it is never trusted for ordering or validation).
 
-**Binding.** A player MUST recompute the world's SHA-256 on open and
-compare it with the save's `world.hash`. If they differ, the save MUST NOT
-be applied — the world changed, and the save belongs to a different copy.
-The player MAY keep the save (keyed to its old hash) but MUST NOT apply
-it to the new world, and MUST tell the player the save does not match
-this copy. A save whose `world.id` does not match the opened world's
-manifest `id` MUST also be refused.
+A **slot is one save**. A world MAY have several slots (the reference
+player offers three); a slot is not a named section inside a save.
+Slots are keyed to the world hash, so each slot belongs to one world.
 
-**Caps.** A save slot MUST be at most 64 KiB (65,536 bytes) of JSON, and
-all slots for one world MUST total at most 256 KiB. An NPC memory entry
-MUST be at most 4 KiB; the reference rebounder memory (§10.1) is under
-512 bytes. A player MUST refuse a save that exceeds its cap, and MUST
+**Binding (base world only).** A save binds to the **base world**, not
+to the file as a whole: `world.hash` is the SHA-256 of the canonical
+base view — the RFC 8785-style canonical JSON of the signed view
+defined in §8, which excludes `signature`, `layers`, `modified`,
+`provenance.history`, and file entries whose `role` is `layer`, and
+includes the other manifest fields plus each non-layer file's `path`,
+`sha256`, and `size`. For a signed world this is the digest the
+signature covers; for an unsigned world the player computes it the
+same way, so the hash exists for any world. A player MUST recompute it
+on open and compare it with the save's `world.hash`. If they differ,
+the save MUST NOT be applied — the base world changed, and the save
+belongs to a different copy. The player MAY keep the save (keyed to
+its old hash) but MUST NOT apply it to the new world, and MUST tell
+the player the save does not match this copy. A save whose `world.id`
+does not match the opened world's manifest `id` MUST also be refused.
+
+Layers are excluded from the binding on purpose: a layer change must
+not erase the player's progress. On open, the player MUST compare the
+world's current layers with the save's `world.layers`; if they differ
+(a layer added, removed, or changed), the player MUST warn the player
+that the layers changed since the save, and still applies the save to
+the base world. Precedence is fixed: layers apply first (as part of
+opening the world), then the save applies on top — the save's recorded
+positions win for the objects it names, because the player's evolved
+copy is the point of the save.
+
+**Caps (both measures).** Every cap below is enforced on **both** the
+raw JSON and the parsed shape: the UTF-8 byte length of the JSON text
+as stored or transmitted MUST fit the byte cap, AND the top-level key
+count of the parsed object MUST be at most 32 (the schema defines 5
+keys for a save and 6 for the rebounder memory; 32 leaves room for
+future fields without allowing a key-spam document). A save slot MUST
+be at most 64 KiB (65,536 bytes) of JSON, and all slots for one world
+MUST total at most 256 KiB. An NPC memory entry MUST be at most 1 KiB
+(1,024 bytes) — the reference rebounder memory (§10.1) is under 512
+bytes, so 1 KiB is twice its size, and the cap applies to every NPC
+memory entry, not only the rebounder's. A future memory type that
+cannot fit in 1 KiB MUST declare its own cap in its spec section, with
+the reason. A player MUST refuse a save that exceeds any cap, and MUST
 refuse a save whose `objects` section names an object the world's
 manifest does not declare.
 
@@ -340,14 +372,18 @@ preview, or an interaction. A save that tries to do any of that MUST be
 rejected as a whole, not partially applied. Saves never execute code;
 a player MUST NOT evaluate, import, or fetch anything a save names.
 
-**Validation.** A player MUST validate a save against its schema before
-applying it, and MUST reject a save with a `version` it does not
-understand (fail-closed: the world opens fresh, the save is kept
-untouched). A player SHOULD migrate an older version forward when a
-documented migration exists; otherwise it MUST discard it (keeping the
-file, not applying it). A malformed save — bad JSON, the wrong shape, a
-non-finite number, a negative counter — MUST be discarded and the world
-opened fresh. The player MUST NOT crash or half-apply a bad save.
+**Validation (atomic, fail-closed).** A save is applied **atomically**:
+either the whole save validates and applies, or none of it does. If
+any section fails validation, the entire save is rejected and the world
+opens fresh; a player MUST NOT apply part of a save. A player MUST
+validate a save against its schema before applying it, and MUST reject
+a save with a `version` it does not understand (fail-closed: the world
+opens fresh, the save is kept untouched). A player SHOULD migrate an
+older version forward when a documented migration exists; otherwise it
+MUST discard it (keeping the file, not applying it). A malformed save —
+bad JSON, the wrong shape, a non-finite number, a negative counter —
+MUST be discarded and the world opened fresh. The player MUST NOT
+crash or half-apply a bad save.
 
 **Storage.** Saves live in local save slots keyed to the world hash
 (IndexedDB in the reference player). The storage layer, its quota and
@@ -357,10 +393,15 @@ the caps the storage layer enforces.
 
 **Export and import.** A save slot MAY be exported as a standalone
 `.wgif-save` file (the same JSON document) so a player can share their
-evolved copy. Import MUST validate the document exactly as a local save
-is validated, including the hash binding: an imported save that matches
-no world the player has is stored as an orphan until its world is
-opened, and is never applied to a different world.
+evolved copy. The export filename MUST carry the world's title and the
+save date: `<Title>-<YYYY-MM-DD>.wgif-save`, where `Title` is the
+world's title with spaces and other non-alphanumeric characters
+replaced by hyphens, and the date is the save's `updated` date — for
+example, `The-Court-2026-11-28.wgif-save`. Import MUST validate the
+document exactly as a local save is validated, including the hash
+binding: an imported save that matches no world the player has is
+stored as an orphan until its world is opened, and is never applied to
+a different world.
 
 ### 10.1 Reference NPC memory: the court rebounder
 
@@ -376,10 +417,20 @@ the NPC waits closer to where the ball actually ends up without
 abandoning its post. Cell counts decay (halved across the grid past a
 cap of 255) so old misses fade. The serialized form is compact JSON
 (`v`, `seed`, `makes`, `misses`, `miss`, `shot`), under 512 bytes, and
-`parseMemory` rejects anything malformed (bad JSON, the wrong version,
-the wrong shape, a negative or non-integer count, a heatmap of the
-wrong length) by returning null — the NPC starts fresh. The memory
-applies to the NPC whichever runtime drives it (rules or the ONNX
-clone): it biases where the NPC waits, not how the model thinks. A
-future memory type MUST follow the same rules — fixed-size, bounded,
-deterministic, validated on load, and small enough for the 4 KiB cap.
+fits the 1 KiB per-entry cap with room to spare.
+
+**"Malformed" means any deviation from the schema, and the parser
+rejects it.** `parseMemory` returns null — the NPC starts fresh — for
+bad JSON; a non-object document; the wrong `v`; a missing key or an
+extra (unknown) key; a value of the wrong type; a `seed` outside the
+unsigned 32-bit range; a negative, non-integer, or over-cap count
+(`makes` / `misses` must be at most 1,000,000); or a heatmap of the
+wrong length, with a non-integer, negative, or over-255 cell. The
+parser MUST NOT coerce or normalise: it never converts a string to a
+number, fills in a missing field, clamps a value into range, or drops
+an unknown key — any deviation is a rejection. The memory applies to
+the NPC whichever runtime drives it (rules or the ONNX clone): it
+biases where the NPC waits, not how the model thinks. A future memory
+type MUST follow the same rules — fixed-size, bounded, deterministic,
+validated on load (rejecting on any deviation, never coercing), and
+small enough for the 1 KiB cap.

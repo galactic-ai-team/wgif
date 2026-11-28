@@ -83,16 +83,37 @@ describe('rebounder memory (WGIF Memory, SPEC §10 DRAFT)', () => {
     let mem = createMemory(7);
     mem = recordShot(mem, 'miss', [0, 0, 0], [1, 0, 1], BOUNDS);
     const good = serializeMemory(mem);
+    const goodObj = JSON.parse(good) as Record<string, unknown>;
     expect(parseMemory(good)).toEqual(mem);
+    // Not JSON, or not an object.
     expect(parseMemory('not json')).toBeNull();
     expect(parseMemory('')).toBeNull();
     expect(parseMemory('[]')).toBeNull();
-    expect(parseMemory(JSON.stringify({ ...JSON.parse(good) as object, v: 2 }))).toBeNull();
-    expect(parseMemory(JSON.stringify({ ...JSON.parse(good) as object, v: 1, misses: -1 }))).toBeNull();
-    expect(parseMemory(JSON.stringify({ ...JSON.parse(good) as object, v: 1, misses: 1.5 }))).toBeNull();
-    expect(parseMemory(JSON.stringify({ ...JSON.parse(good) as object, v: 1, miss: [1, 2, 3] }))).toBeNull();
-    expect(parseMemory(JSON.stringify({ ...JSON.parse(good) as object, v: 1, miss: new Array(16).fill(256) }))).toBeNull();
-    expect(parseMemory(JSON.stringify({ ...JSON.parse(good) as object, v: 1, shot: 'hot' }))).toBeNull();
+    expect(parseMemory('42')).toBeNull();
+    expect(parseMemory('"hello"')).toBeNull();
+    // Wrong version.
+    expect(parseMemory(JSON.stringify({ ...goodObj, v: 2 }))).toBeNull();
+    // A missing key, or an extra (unknown) key: the schema is exact, never normalised.
+    const { seed: _seed, ...noSeed } = goodObj;
+    expect(parseMemory(JSON.stringify(noSeed))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, extra: 'free' }))).toBeNull();
+    // A value of the wrong type is not coerced into the right one.
+    expect(parseMemory(JSON.stringify({ ...goodObj, makes: '1' }))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, seed: '7' }))).toBeNull();
+    // A seed outside the unsigned 32-bit range.
+    expect(parseMemory(JSON.stringify({ ...goodObj, seed: -1 }))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, seed: 2 ** 32 }))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, seed: 7.5 }))).toBeNull();
+    // A negative, fractional, or over-cap count.
+    expect(parseMemory(JSON.stringify({ ...goodObj, misses: -1 }))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, misses: 1.5 }))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, misses: 1_000_001 }))).toBeNull();
+    // A heatmap of the wrong length, or with a bad cell.
+    expect(parseMemory(JSON.stringify({ ...goodObj, miss: [1, 2, 3] }))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, miss: new Array(16).fill(256) }))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, miss: new Array(16).fill(-1) }))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, miss: new Array(16).fill(0.5) }))).toBeNull();
+    expect(parseMemory(JSON.stringify({ ...goodObj, shot: 'hot' }))).toBeNull();
   });
 
   it('cell counts decay when a cell passes the cap, so old misses fade', () => {

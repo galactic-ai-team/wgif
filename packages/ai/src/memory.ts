@@ -143,27 +143,47 @@ export function learnedHome(mem: RebounderMemory, declaredHome: Vec3, bounds: Co
   ];
 }
 
+/** The serialized form of a RebounderMemory, as it appears in a save (SPEC §10). */
+export interface SerializedRebounderMemory {
+  v: 1;
+  seed: number;
+  makes: number;
+  misses: number;
+  miss: number[];
+  shot: number[];
+}
+
+/** The memory as a plain object in its serialized form (the same fields `serializeMemory` writes). */
+export function toSerializedMemory(mem: RebounderMemory): SerializedRebounderMemory {
+  return { v: mem.version, seed: mem.seed, makes: mem.makes, misses: mem.misses, miss: [...mem.missHeat], shot: [...mem.shotHeat] };
+}
+
 /** Serializes a memory to compact JSON (a few hundred bytes). */
 export function serializeMemory(mem: RebounderMemory): string {
-  return JSON.stringify({
-    v: mem.version,
-    seed: mem.seed,
-    makes: mem.makes,
-    misses: mem.misses,
-    miss: mem.missHeat,
-    shot: mem.shotHeat,
-  });
+  return JSON.stringify(toSerializedMemory(mem));
 }
 
 const isInt = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0;
+/** A shot counter: a non-negative integer, capped so a save cannot claim a lifetime of play in one number. */
+const MEMORY_MAX_COUNT = 1_000_000;
+const isCount = (n: unknown): n is number => isInt(n) && (n as number) <= MEMORY_MAX_COUNT;
+/** A model seed is an unsigned 32-bit integer, as in the model descriptor (§6). */
+const isSeed = (n: unknown): n is number => isInt(n) && (n as number) <= 0xffff_ffff;
 const isHeat = (a: unknown): a is number[] =>
   Array.isArray(a) && a.length === MEMORY_GRID * MEMORY_GRID && a.every((n) => isInt(n) && n <= MEMORY_CELL_CAP);
+/** The only keys a serialized memory may have. Anything else is a deviation from the schema. */
+const MEMORY_KEYS = ['v', 'seed', 'makes', 'misses', 'miss', 'shot'] as const;
 
 /**
- * Parses a serialized memory. Anything malformed — bad JSON, the wrong
- * version, the wrong shape, a negative or non-integer count, a heatmap of
- * the wrong length — returns null, and the caller starts fresh. A save
- * file is user data; it is never trusted.
+ * Parses a serialized memory. "Malformed" means any deviation from the
+ * schema, and it returns null: bad JSON; a non-object document; the wrong
+ * version; a missing key or an extra (unknown) key; a value of the wrong
+ * type; a seed outside the unsigned 32-bit range; a negative, non-integer,
+ * or over-cap count; or a heatmap of the wrong length, with a non-integer,
+ * negative, or over-255 cell. It never coerces or normalises — no
+ * converting a string to a number, filling in a missing field, clamping a
+ * value into range, or dropping an unknown key. A save file is user data;
+ * it is never trusted.
  */
 export function parseMemory(text: string): RebounderMemory | null {
   let raw: unknown;
@@ -172,9 +192,10 @@ export function parseMemory(text: string): RebounderMemory | null {
   } catch {
     return null;
   }
-  if (typeof raw !== 'object' || raw === null) return null;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
-  if (o['v'] !== MEMORY_VERSION || !isInt(o['seed']) || !isInt(o['makes']) || !isInt(o['misses'])) return null;
+  if (Object.keys(o).length !== MEMORY_KEYS.length || !MEMORY_KEYS.every((k) => k in o)) return null;
+  if (o['v'] !== MEMORY_VERSION || !isSeed(o['seed']) || !isCount(o['makes']) || !isCount(o['misses'])) return null;
   if (!isHeat(o['miss']) || !isHeat(o['shot'])) return null;
   return { version: 1, seed: o['seed'] as number, makes: o['makes'] as number, misses: o['misses'] as number, missHeat: [...(o['miss'] as number[])], shotHeat: [...(o['shot'] as number[])] };
 }
