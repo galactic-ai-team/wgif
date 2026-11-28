@@ -14,6 +14,9 @@ const budgets = JSON.parse(readFileSync(resolve(WORLDS_ROOT, '../../scripts/size
 };
 
 describe.each(Object.keys(WORLDS))('sample world %s', (name) => {
+  // The city world is the biggest (it builds the world twice for the reproducibility check)
+  // and takes ~9.5 s on a loaded machine, past the 5 s default — so it gets a longer timeout.
+  const timeout = name === 'city' ? 30_000 : undefined;
   it('is reproducible, valid, inside the Phase One budgets and matches the committed file', async () => {
     const a = await WORLDS[name]!();
     const b = await WORLDS[name]!();
@@ -32,7 +35,7 @@ describe.each(Object.keys(WORLDS))('sample world %s', (name) => {
     // Committed copy is exactly what the generator makes (like court.wgif).
     const committed = new Uint8Array(readFileSync(resolve(WORLDS_ROOT, `${name}.wgif`)));
     expect(committed).toEqual(a);
-  });
+  }, timeout);
 });
 
 describe('gallery', () => {

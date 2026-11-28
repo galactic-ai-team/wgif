@@ -7,7 +7,7 @@ import { EditSession, isLayerOp } from './edit.js';
 import { exportWorld, slug, type ExportResult } from './exporter.js';
 import { Hud } from './hud.js';
 import { mergeState, sanitizeRules, type GameState } from './interactions.js';
-import { createMemoryApi, DEFAULT_SLOT, openSaveStore, type MemoryApi, type SaveStore, type SaveWorld } from './memory.js';
+import { createMemoryApi, DEFAULT_SLOT, exportSave, importSave, openSaveStore, type MemoryApi, type SaveStore, type SaveWorld } from './memory.js';
 import {
   MAX_REMOTE_BYTES, SHARE_CACHE, SHARE_KEY, TooLargeError, WGIF_MEDIA_TYPE, imageNameFor, isAppleMobile, isAndroid, nameFromUrl, notAWorld, pickerAccept, previewFits, readCapped, readSrcParam,
 } from './opening.js';
@@ -196,6 +196,9 @@ function syncButtons(): void {
   $<HTMLButtonElement>('ed-undo').disabled = !session.edits.canUndo;
   $<HTMLButtonElement>('ed-discard').disabled = !session.edits.dirty;
   $<HTMLButtonElement>('export').disabled = doc.policy.via === 'layer' && count === 0;
+  // A save only exists for a world with a memory (a rebounder); without one there is nothing to share.
+  $('export-save').hidden = !session.memory;
+  $('import-save').hidden = !session.memory;
 }
 
 function renderInfo(): void {
@@ -842,6 +845,62 @@ $('forget').addEventListener('click', async () => {
   syncButtons();
   renderGame();
   notify('Progress for this world was reset.');
+});
+
+// ---- the §10 save, shared as a file ---------------------------------------------------------------
+// Export: the current memory, scores and player progress as a `.wgif-save` file (data only, never
+// code), under the §10 filename. The local slot is updated too, so the exported file and the
+// saved copy agree.
+$('export-save').addEventListener('click', async () => {
+  if (!session?.memory || !session.saveWorld) return;
+  const exported = exportSave(session.memory, session.saveWorld, session.doc.world.manifest.title);
+  try {
+    const store = await saveStorePromise;
+    await store.put(session.saveWorld.hash, DEFAULT_SLOT, exported.json);
+  } catch (e) {
+    console.warn('WGIF Player: the exported save could not be stored locally', e);
+  }
+  await shareOrDownload(new File([exported.bytes as Uint8Array<ArrayBuffer>], exported.fileName, { type: 'application/json' }), exported.bytes, 'application/json');
+  notify(`Exported ${exported.fileName}. Share it to give someone your evolved copy.`);
+});
+
+// Import: a `.wgif-save` file picked from the device. The bytes are validated (byte cap, then the
+// envelope, then the full document) before anything is stored or applied; a rejected file changes
+// nothing. A save that matches this world replaces the local slot and restores into the game.
+$('import-save').addEventListener('click', () => {
+  if (!session?.memory || !session.saveWorld) return;
+  $<HTMLInputElement>('import-save-file').click();
+});
+
+$('import-save-file').addEventListener('change', async () => {
+  const input = $<HTMLInputElement>('import-save-file');
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file || !session?.memory || !session.saveWorld) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const imported = importSave(bytes, session.saveWorld.hash);
+  if (!imported.ok) {
+    showError(`That save could not be imported: ${imported.reason}. Nothing was changed.`);
+    return;
+  }
+  const restored = session.memory.onOpen(imported.json, session.saveWorld);
+  if (!restored.ok) {
+    showError(`That save could not be used: ${restored.reason}. Nothing was changed.`);
+    return;
+  }
+  try {
+    const store = await saveStorePromise;
+    await store.put(session.saveWorld.hash, DEFAULT_SLOT, imported.json);
+  } catch (e) {
+    console.warn('WGIF Player: the imported save could not be stored locally', e);
+    notify(`Imported ${file.name}, but it could not be stored on this device — it will be saved again when something changes.`);
+    return;
+  }
+  if (Object.keys(restored.scores).length > 0) {
+    applyScores(restored.scores);
+    renderGame();
+  }
+  notify(`Imported ${file.name}. This copy now plays from the shared save.`);
 });
 
 // ---- files in and out ----------------------------------------------------------------------------

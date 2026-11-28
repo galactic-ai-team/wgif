@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkSaveEnvelope, createMemoryApi, memorySaveStore, saveFileName, type SaveWorld } from '../src/memory.js';
+import { checkSaveEnvelope, createMemoryApi, exportSave, importSave, memorySaveStore, saveFileName, type SaveWorld } from '../src/memory.js';
 
 const BOUNDS = { min: [-17, 0, -10] as [number, number, number], max: [17, 0, 10] as [number, number, number] };
 const HOME: [number, number, number] = [0, 0, 6];
@@ -168,5 +168,62 @@ describe('SaveStore (in-memory, same contract as the IndexedDB one)', () => {
     expect(checkSaveEnvelope(goodSave(WORLD.hash), WORLD.hash)).toEqual({ ok: true });
     expect(checkSaveEnvelope(goodSave('e'.repeat(64)), WORLD.hash)).toEqual({ ok: false, reason: 'save does not match this world' });
     expect(checkSaveEnvelope('nope', WORLD.hash)).toEqual({ ok: false, reason: 'save is not valid JSON' });
+  });
+});
+
+describe('export / import a save (share an evolved copy, SPEC §10)', () => {
+  const evolved = (): { api: ReturnType<typeof createMemoryApi>; exported: ReturnType<typeof exportSave> } => {
+    const api = createMemoryApi(7, BOUNDS);
+    api.recordShot('make', [8.2, 1.7, 0], null);
+    api.recordShot('miss', [8.2, 1.7, 0], [-15, 0.12, -8]);
+    api.setScores({ 'court-shootout.highScore': 12, 'court-shootout.plays': 3 });
+    return { api, exported: exportSave(api, WORLD, 'The Court') };
+  };
+
+  it('round-trips: export, import, store, restore — the memory, scores and player progress come back', async () => {
+    const { api, exported } = evolved();
+    expect(exported.fileName).toMatch(/^The-Court-\d{4}-\d{2}-\d{2}\.wgif-save$/);
+    expect(new TextDecoder().decode(exported.bytes)).toBe(exported.json);
+    const imported = importSave(exported.bytes, WORLD.hash);
+    expect(imported).toEqual({ ok: true, json: exported.json });
+    if (!imported.ok) throw new Error('unreachable');
+    const store = memorySaveStore();
+    await store.put(WORLD.hash, 'slot-1', imported.json);
+    const fresh = createMemoryApi(7, BOUNDS);
+    expect(fresh.onOpen(await store.get(WORLD.hash, 'slot-1')!, WORLD)).toEqual({ ok: true, layersChanged: false, scores: { 'court-shootout.highScore': 12, 'court-shootout.plays': 3 }, player: { makes: 1, attempts: 2 } });
+    expect(fresh.memory).toEqual(api.memory);
+  });
+
+  it('rejects a save for a different world (wrong hash)', () => {
+    const { exported } = evolved();
+    expect(importSave(exported.bytes, 'e'.repeat(64))).toEqual({ ok: false, reason: 'save does not match this world' });
+  });
+
+  it('rejects an oversized file before parsing it', () => {
+    // 65,537 bytes of junk: the byte cap fires first, so it is never read as JSON.
+    expect(importSave(new Uint8Array(65_537).fill(0x7b), WORLD.hash)).toEqual({ ok: false, reason: 'save is over the 64 KiB slot cap' });
+  });
+
+  it('rejects bad JSON', () => {
+    expect(importSave(new TextEncoder().encode('not json'), WORLD.hash)).toEqual({ ok: false, reason: 'save is not valid JSON' });
+  });
+
+  it('rejects a future version (never coerces it down)', () => {
+    const { exported } = evolved();
+    const doc = JSON.parse(exported.json) as Record<string, unknown>;
+    const future = new TextEncoder().encode(JSON.stringify({ ...doc, version: 2 }));
+    expect(importSave(future, WORLD.hash)).toEqual({ ok: false, reason: 'save has the wrong format or version' });
+  });
+
+  it('a rejected import writes nothing: the store still holds the previous save', async () => {
+    const store = memorySaveStore();
+    const { exported } = evolved();
+    await store.put(WORLD.hash, 'slot-1', exported.json);
+    const before = await store.get(WORLD.hash, 'slot-1');
+    // Each rejected import is refused before any store call; the slot is untouched.
+    expect(importSave(new TextEncoder().encode('not json'), WORLD.hash).ok).toBe(false);
+    expect(importSave(exported.bytes, 'e'.repeat(64)).ok).toBe(false);
+    expect(importSave(new Uint8Array(65_537), WORLD.hash).ok).toBe(false);
+    expect(await store.get(WORLD.hash, 'slot-1')).toBe(before);
   });
 });

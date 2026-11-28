@@ -434,3 +434,63 @@ biases where the NPC waits, not how the model thinks. A future memory
 type MUST follow the same rules — fixed-size, bounded, deterministic,
 validated on load (rejecting on any deviation, never coercing), and
 small enough for the 1 KiB cap.
+
+### 10.2 The Player Memory API (any world)
+
+The save format above is world-agnostic: any world can use it through
+the same four operations, which the reference player exposes as its
+Player Memory API (`apps/player/src/memory.ts`):
+
+- **restore** — validate a save document (envelope, binding, caps,
+  every section) and apply it atomically, or reject it whole. Restoring
+  is the only way state enters a world from a save; a world MUST NOT
+  read a save's fields directly.
+- **record** — add one event to the in-memory state (a shot, a score,
+  a move). Recording never writes a file; it marks the state dirty.
+- **snapshot** — serialize the current in-memory state into a §10 save
+  document (plain JSON). A snapshot is what gets stored, exported, and
+  shared.
+- **reset** — forget the memory, scores and player progress for this
+  world (the "Reset progress" button), and delete the slot.
+
+**Which fields a world declares.** A world declares what it remembers
+by the sections it writes, and each section is keyed to something the
+world already declares:
+
+- `npc` — one entry per NPC purpose the world's `models/` declares
+  (`rebounder` for the court; a future drone or guide would declare
+  its own purpose and its own memory type, with its own spec section
+  and its own 1 KiB cap). The entry is that memory type's serialized
+  form, validated by that type's own parser.
+- `scores` — named counters, keyed by minigame id
+  (`<minigame-id>.highScore`, `<minigame-id>.plays`): the minigame the
+  world's `interactions.json` declares.
+- `objects` — positions of named objects, each an `id` the world's
+  manifest declares plus a `[x, y, z]` triple. A save MUST NOT name an
+  object the manifest does not declare.
+- `player` — progress counters under names the game itself defines
+  (`makes`, `attempts` for the Shootout).
+
+A world that declares none of these has no memory to save; the API
+simply does nothing for it. The memory layer never invents a field: if
+a world does not declare it, it is not in the save.
+
+**Built today vs planned.** This section is a draft, and the parts of
+it are at different stages — the list below is the honest state of it:
+
+- **Built:** the §10 save format, the base-world binding, the caps,
+  and atomic fail-closed validation; the court rebounder memory
+  (§10.1); scores and player progress applied on restore; the learned
+  home wired into the rebounder at world open; the in-memory SaveStore
+  (the reference player uses one slot, `slot-1`); export and import of
+  a save as a `.wgif-save` file (byte cap checked before parsing,
+  envelope checked, nothing written on reject).
+- **Planned:** the IndexedDB SaveStore (Dee's lane — the interface and
+  its contract are written, the store is not); object positions applied
+  on restore (validated today, carried by the existing WorldSaver
+  instead); a multi-slot UI (the store supports several slots per
+  world; the player only uses one); memory types beyond the rebounder
+  (a city drone and a gallery guide both need a new rules behaviour
+  first — `drop` / gaze + named-target); orphan imports (an imported
+  save whose world the player has never opened is kept until that
+  world is opened, and never applied to a different world).

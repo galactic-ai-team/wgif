@@ -199,6 +199,39 @@ export function saveFileName(title: string, updated: string): string {
   return `${slug}-${date}.wgif-save`;
 }
 
+/**
+ * Export a save: the current memory, scores and player progress as a §10
+ * save document, as bytes, plus the §10 export filename
+ * (`<Title>-<YYYY-MM-DD>.wgif-save`). The bytes are the same JSON the
+ * store holds, so the exported file and the local slot agree. Data only,
+ * never code. The caller stores the JSON too (so the local slot is
+ * current) and downloads the bytes under the filename.
+ */
+export function exportSave(api: MemoryApi, world: SaveWorld, title: string): { json: string; bytes: Uint8Array; fileName: string } {
+  const json = api.snapshot(world);
+  const doc = JSON.parse(json) as SaveDocument; // our own output, so this cannot fail
+  return { json, bytes: new TextEncoder().encode(json), fileName: saveFileName(title, doc.updated) };
+}
+
+/**
+ * Import a save: the byte cap is checked BEFORE parsing (so a huge file
+ * is refused without ever being read as JSON), then the envelope is
+ * checked with `checkSaveEnvelope`. Returns the validated save JSON on
+ * success; on failure returns the reason and writes nothing (this
+ * function touches no store — the caller stores and restores only on
+ * success). Never coerces: a wrong hash, a version it does not
+ * understand, or an oversized document is a rejection, not a repair.
+ * The full document (state sections, NPC memory) is validated by
+ * `restore` when the caller applies it.
+ */
+export function importSave(bytes: Uint8Array, expectedWorldHash: string): { ok: true; json: string } | { ok: false; reason: string } {
+  if (bytes.length > SAVE_SLOT_BYTES) return { ok: false, reason: 'save is over the 64 KiB slot cap' };
+  const json = new TextDecoder().decode(bytes);
+  const checked = checkSaveEnvelope(json, expectedWorldHash);
+  if (!checked.ok) return checked;
+  return { ok: true, json };
+}
+
 const isFiniteVec3 = (v: unknown): v is Vec3 =>
   Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n));
 
