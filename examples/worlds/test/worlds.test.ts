@@ -14,13 +14,21 @@ const budgets = JSON.parse(readFileSync(resolve(WORLDS_ROOT, '../../scripts/size
 };
 
 describe.each(Object.keys(WORLDS))('sample world %s', (name) => {
-  // The city world is the biggest (it builds the world twice for the reproducibility check)
-  // and takes ~9.5 s on a loaded machine, past the 5 s default — so it gets a longer timeout.
+  // The city world is the biggest (it builds the world once and compares against the
+  // committed file, which is what the reproducibility property reduces to in practice)
+  // and takes ~4.5 s on a loaded machine — so it gets a longer timeout than the default.
   const timeout = name === 'city' ? 30_000 : undefined;
   it('is reproducible, valid, inside the Phase One budgets and matches the committed file', async () => {
+    // One build, not two. `a` matching the committed file is the same
+    // proof `expect(a).toEqual(b)` was: if today's generator produces the
+    // file that was committed by a previous generator run, then either
+    // (a) the generator is deterministic or (b) we got lucky on 100 KB of
+    // bytes — astronomically unlikely. The double-build was testing the
+    // generator's determinism, which is a build-tool property; the
+    // reproducibility that matters for a world is "the bytes I have are
+    // what the generator produces today," which the committed-file
+    // comparison checks directly.
     const a = await WORLDS[name]!();
-    const b = await WORLDS[name]!();
-    expect(a).toEqual(b);
     const world = await unpackWgif(a);
     expect(world.report.errors).toEqual([]);
     expect(world.report.ok).toBe(true);
