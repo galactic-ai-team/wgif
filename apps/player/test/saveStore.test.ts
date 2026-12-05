@@ -2,22 +2,19 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { deleteSaveDatabase, IndexedDBStore } from '../src/saveStore.js';
 import { memorySaveStore, SAVE_SLOT_BYTES, type SaveStore, type SaveWorld } from '../src/memory.js';
 
-// fake-indexeddb installs a global indexedDB in the test process; if it is
-// not installed, the IndexedDB-specific tests skip cleanly (so the patch
-// does not strictly require the devDependency to land).
+// fake-indexeddb installs a global indexedDB in the test process. It is a
+// devDependency, so the IndexedDB tests run in CI; the try/catch is a
+// safety net (if the package is ever missing, the IndexedDB-specific tests
+// skip instead of failing the whole file). The import is a literal
+// specifier: fake-indexeddb's package.json "exports" does not expose the
+// ./auto subpath's types under moduleResolution "Bundler" (TS7016), and
+// that is fixed by the test/fake-indexeddb-auto.d.ts declaration — the
+// package's own one, repeated here — not by making the specifier computed,
+// which would trade a type-level fix for a runtime one (and a bundler
+// directive) and lose static resolution of the import.
 const idbAvailable = await (async () => {
-  // Fast path: already available (a test setup file installed it, or the
-  // browser always has it).
-  if (typeof indexedDB !== 'undefined') return true;
-  // A computed specifier, not a literal: fake-indexeddb's package.json
-  // "exports" does not expose the ./auto subpath's types under
-  // moduleResolution "Bundler", so a literal import is a TS7016 error
-  // here. A non-literal specifier is unresolved at compile time and
-  // needs no type, and the try/catch below handles a missing package
-  // the same way as any other load failure.
-  const specifier: string = 'fake-indexeddb/auto';
   try {
-    await import(/* @vite-ignore */ specifier);
+    await import('fake-indexeddb/auto');
     return typeof indexedDB !== 'undefined';
   } catch {
     return false;
@@ -197,6 +194,63 @@ if (idbAvailable) {
       await expect(store.list(WORLD.hash)).resolves.toEqual([]);
       await expect(store.delete(WORLD.hash, 'slot-1')).resolves.toBeUndefined();
       await deleteSaveDatabase(dbName);
+    });
+  });
+
+  describe('IndexedDBStore — the per-world cap is computed from the stored JSON, not the cached bytes', () => {
+    // A cached size on a security boundary is dangerous if a future writer
+    // (a migration, a bulk import) writes a record without going through
+    // put: it could set `bytes` wrong, and a cap that trusts it would let
+    // a world exceed 256 KiB. The cap recomputes each record's size from
+    // its stored JSON, so a wrong `bytes` cannot weaken it. This test
+    // writes a record with a deliberately lying `bytes` (1, for a ~60 KiB
+    // document) straight into the object store, bypassing put, then checks
+    // the cap still fires on the true size.
+    it('a record with a wrong cached bytes cannot push the world over the cap', async () => {
+      const dbName = `wgif-saves-test-raw-bytes-${Date.now()}`;
+      const store = await IndexedDBStore.open(dbName);
+      try {
+        const big = (n: number): string =>
+          JSON.stringify({
+            format: 'wgif-save',
+            version: 1,
+            world: { hash: WORLD.hash, id: WORLD.id, layers: [] },
+            state: { scores: { pad: 'x'.repeat(n) } },
+            updated: '',
+          });
+        // Write a ~60 KiB save straight into the store, with a lying `bytes`.
+        const rawJson = big(60_000);
+        await new Promise<void>((resolve, reject) => {
+          const req = indexedDB.open(dbName, 1);
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction('slots', 'readwrite');
+            tx.objectStore('slots').put({
+              key: `${WORLD.hash}/slot-1`,
+              worldHash: WORLD.hash,
+              slot: 'slot-1',
+              json: rawJson,
+              bytes: 1,
+            });
+            tx.oncomplete = () => {
+              db.close();
+              resolve();
+            };
+            tx.onerror = () => reject(tx.error ?? new Error('raw write failed'));
+          };
+          req.onerror = () => reject(req.error ?? new Error('could not open DB for raw write'));
+        });
+        // Three more ~60 KiB saves through put: the true total is now ~240 KiB.
+        for (let i = 2; i <= 4; i++) await store.put(WORLD.hash, `slot-${i}`, big(60_000));
+        // A fourth would push the true total past 256 KiB — it must be
+        // rejected even though the cached bytes say the world is nearly empty.
+        await expect(store.put(WORLD.hash, 'slot-5', big(60_000))).rejects.toThrow(/256 KiB/);
+        // And the raw record is still there, untouched.
+        expect(await store.get(WORLD.hash, 'slot-1')).toBe(rawJson);
+      } finally {
+        store.close();
+        await deleteSaveDatabase(dbName);
+      }
     });
   });
 } else {
