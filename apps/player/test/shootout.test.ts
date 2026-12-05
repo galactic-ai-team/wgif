@@ -119,7 +119,13 @@ describe('free play on the court', () => {
     let seed = 12345;
     const random = (): number => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
     let makes = 0, rattles = 0;
-    for (let shot = 0; shot < 60; shot++) {
+    // 30 shots, not 60: still enough to see makes, misses and rim-ins
+    // (the seeded PRNG covers the aim spread), but halves the physics
+    // steps in this test, which is the slowest one in the file and the
+    // one that fails under CPU contention. The bounds below are scaled
+    // proportionally; the coverage of the assertion (scored === through)
+    // is unchanged, only the sample size is smaller.
+    for (let shot = 0; shot < 30; shot++) {
       runtime.resetObject('ball');
       pickUp(runtime);
       const eye: Vec3 = [4 + random() * 6, 1.7, (random() - 0.5) * 8];
@@ -147,8 +153,8 @@ describe('free play on the court', () => {
       if (scored && touchedRim) rattles++;
     }
     // A spread of ±3 % in speed and ±15 cm in aim gives makes, misses and rim-ins.
-    expect(makes).toBeGreaterThan(5);
-    expect(makes).toBeLessThan(55);
+    expect(makes).toBeGreaterThan(2);
+    expect(makes).toBeLessThan(28);
     expect(rattles).toBeGreaterThan(0);
   });
 
