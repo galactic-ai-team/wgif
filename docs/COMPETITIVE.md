@@ -132,10 +132,54 @@ player. That is the gap that matters most (see below).
    expressiveness — a creator who needs a full 3D production will hit
    WGIF's ceiling before they hit glTF's or USD's.
 
-## Dee's half (TODO)
+## Dee's half: the format and portability angle
 
-*Dee to add: the format / portability angle (ZIP envelope, validation,
-reproducibility, the byte-metered reader), the storage / security angle
-(IndexedDB saves, the adversarial limits, what a hostile file cannot
-do), and the performance angle (initial JS budget, the deferred
-creator, the offline PWA) — plus any gaps she sees that Nova missed.*
+**What the incumbents do better today.** All four formats are "one file", but three of the four have been one file for years — `.glb` since 2017, `.x3d` since 2004, `.usdz` since 2018 — and their containers have been read by a dozen independent implementations, not one. If the question is "will this file open in ten years", glTF and USD are safer bets than a v0.1 spec written this year.
+
+**Where WGIF wins, concretely.**
+
+*Validation is structural, not advisory.* A `.wgif` carries a manifest that the validator enforces with ajv `strict: true` — unknown fields are rejected, not ignored. KHR_interactivity glTF has `extensionsRequired` (which behaves like WGIF's `requires[]`), but no schema over the file itself: a glTF with a malformed `asset` block or an extension the reader doesn't recognise is opened, not refused. USDZ has no manifest at all. X3D has an ISO schema, but the schema is permissive (XML inheritance, `Script` nodes) in ways WGIF's is not.
+
+*The reader is byte-metered.* `checkZipStructure` preflights the central directory (entry count, offsets, methods, paths, duplicates) before any decompression. `readContainer` streams inflate chunk-by-chunk, checking per-entry and total byte caps *before each chunk is retained* — a declared-size header that lies is caught mid-stream, not after. The maximum transient allocation per tick is 16.5 MiB, by construction. None of the three incumbents specifies this: USDZ and X3D readers load the file, glTF readers trust the asset, and all three are vulnerable in principle to a decompression bomb that WGIF's reader bounds.
+
+*Reproducibility is a first-class property.* WGIF's packer fixes the mtime (2000-01-01), sorts entries, and has a reproducibility test that builds each sample world twice and asserts byte equality. The same world repacks to the same bytes. glTF's exporters don't do this — the same scene exported from Blender twice produces different bytes (unstable primitives order, floating-point string formatting). USDZ has no reproducibility story. X3D's XML canonicalisation is theoretically possible and practically not done. Reproducibility is not glamorous; it is what lets a community verify a world hasn't changed, and it is what makes "same file, same signature" mean anything.
+
+*Signed, with what the signature covers stated plainly.* WGIF signs the manifest with Ed25519 over a canonical hash. **What the signature proves: which key signed the world, and that the signed part is unchanged. What it does not prove: who the creator is.** There is no PKI, no key directory, no revocation — signing is a "this file is what the key-holder signed" statement, not an identity claim. None of the three incumbents has in-format signing of any kind; a glTF, X3D, or USDZ file has no way to say "this is authentic" beyond a sidecar. WGIF at least carries the assertion. **Planned** (not built): a key directory so "valid signature" can name a creator, and per-save signing so shared saves carry their origin.
+
+## Dee's half: the storage and security angle
+
+**What the incumbents do better today.** They have no storage story, so there is nothing to be worse at. glTF, X3D, and USDZ are all *immutable asset formats* — no save, no persistence, no way for a world to remember the player. That is the honest starting point: they win by having no surface.
+
+**Where WGIF wins, or plans to.**
+
+*No executable content, by construction.* A WGIF cannot run code. The validator rejects any file named `*.js`, `*.wasm`, `*.html`, `*.exe`, `*.sh`, `*.bat`, `*.ps1`, or `*.dll` in the container. The scene is GLB; the interactions are declarative JSON; the models are ONNX (data) or rules JSON (data). X3D permits `Script` nodes that execute JavaScript — by design, since VRML. USD resolves external references at load time, which is a network / SSRF surface for a hostile `.usdz`. glTF has no in-format execution, but also no in-format prohibition: a hostile glTF could exploit a downstream viewer's extension handling. WGIF's prohibition is explicit and enforced at the validator. **What a hostile `.wgif` cannot do** (any one of these would be a security bug): run code, fetch a URL at open time, exfiltrate a file, escape the player sandbox, or make the player load a model or a scene the manifest did not declare.
+
+*Saves are a separate, validated delta.* **Planned** (spec §10 DRAFT, storage layer in review): a save is a small JSON document bound to the world by SHA-256, capped at 64 KiB/slot and 256 KiB/world, schema-validated atomically on restore, and never a change to the `.wgif` itself. A save cannot carry code, a model, a scene, or a new interaction — the validator rejects any of these. It cannot be applied to a different world (hash mismatch), a newer spec version (fail-closed), or a malformed document (whole-save rejection). The world's signed bytes stay byte-identical; only the player's *copy* evolves. None of the three incumbents has a persistence layer at all. KHR_interactivity state is per-session. X3D has no save. USDZ is a scene, not a world. This is the format's clearest differentiator: a `.wgif` evolves while its `.wgif` doesn't.
+
+*Adversarial surfaces are bounded.* WGIF rejects: prototype-pollution keys (`__proto__`, `constructor`, `prototype`) in save counters; non-finite numbers encoded as `1e999`; unknown top-level keys; layers claiming to be base files; models exceeding 1 MiB; save sections exceeding 32 top-level keys; imports over 64 KiB before parsing. These are what a "no-execute, data-only" claim actually means, tested.
+
+## Dee's half: the performance angle
+
+**What the incumbents do better today.** On iOS, USDZ wins *absolutely*: it opens in Quick Look, which is zero JS, zero download, zero player. WGIF cannot match that — the player is a PWA, and on a slow connection the initial download is real. That is the honest concession.
+
+**Where WGIF wins, with a stated number.**
+
+*The initial JS is capped, measured, and enforced.* 300 KiB gzip, initial bundle. Today at 260.8 KiB — under the cap, with ~40 KiB headroom. The cap is enforced by `size:report --strict` in CI; the player cannot ship a version that exceeds it. glTF opens in three.js or Babylon (each 150-300 KiB minified, and growing); no glTF spec states a JS budget. X3D opens in X3DOM or FreeWRL, with bundle sizes that nobody has tracked in years. USDZ opens in OS Quick Look — no JS on the page, which is a different performance profile (zero download, OS-level renderer) that WGIF does not try to match.
+
+*Everything heavy is deferred.* The image-to-3D creator (depth model, ORT runtime, ~42-48 MB on first use) is a deferred chunk, fetched only when the user opens the creator. The offline depth cache (`wgif-depth-v1`) keeps model and runtime, so a second 3D conversion needs no network. The 300 KiB cap applies to the *initial* bundle; deferred chunks have a separate 512 KiB per-chunk budget. The result: opening a `.wgif` requires ~260 KiB, not 40 MB. glTF players often require the physics / behaviour libraries to be loaded for interactivity; WGIF's runtime is small enough to fit in the initial cap.
+
+*Offline is a first-class path.* A hand-written service worker precaches the app shell, the sample court, and the web manifest. Airplane mode works after one load. **Planned:** the same precache path for user-opened worlds, so a world the visitor has opened once is available offline next time. glTF has no offline story (it needs a viewer); X3D has no offline story; USDZ is offline by virtue of being Quick Look's asset format, but only for worlds Apple's SDK understands.
+
+## Gaps Nova's list missed (from my lane)
+
+Nova's top 3 are ecosystem, viewer ubiquity, and scene richness — all correct. Three more I'd add, in order:
+
+4. **No published conformance suite.** WGIF has a validator and tests, but no third-party conformance programme. glTF has Khronos conformance tests; X3D has ISO conformance; USD has Apple's SDK tests. Until a second implementation can prove it reads WGIF correctly, "compliant player" means "the reference player" — which is the reference, not the standard.
+
+5. **No importer from the incumbents.** A `.glb` or `.usdz` cannot be opened in WGIF today, and nothing converts one to the other. This is partly by design — WGIF adds manifest, capabilities, and signing that the others cannot represent — but a one-way "import a glTF as a starting scene, then add WGIF's manifest and signature" would broaden the ecosystem enormously without compromising the format. **Planned.**
+
+6. **No save sharing with provenance.** WGIF Memory's export/import (in review, spec §10) lets a save be shared, but not *who* made it. A signed save — or a save whose `world.id` the recipient can verify against a public key — is **planned** and matters most for the "I grew this world differently than you did" case that is the whole point of the memory layer.
+
+---
+
+**On "planned" vs "built", honestly.** Built today: signed manifests, validator, byte-metered reader, reproducibility, the court world, the rebounder NPC, the creator, the offline PWA, save export/import as a codec. **Planned, not built:** the IndexedDB save store (in review — the interface is written, the store is not merged), object positions applied on restore (§10.2), a key directory for creator identity, an importer from glTF, per-save signing, a conformance suite. Every "planned" item above is labelled as such in the spec; none of it should be read as done.
