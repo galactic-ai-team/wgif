@@ -7,7 +7,7 @@ import { EditSession, isLayerOp } from './edit.js';
 import { exportWorld, slug, type ExportResult } from './exporter.js';
 import { Hud } from './hud.js';
 import { mergeState, sanitizeRules, type GameState } from './interactions.js';
-import { createMemoryApi, DEFAULT_SLOT, exportSave, importSave, openSaveStore, type MemoryApi, type SaveStore, type SaveWorld } from './memory.js';
+import { buildSaveWorld, createMemoryApi, DEFAULT_SLOT, exportSave, importSave, openSaveStore, type MemoryApi, type SaveStore, type SaveWorld } from './memory.js';
 import {
   MAX_REMOTE_BYTES, SHARE_CACHE, SHARE_KEY, TooLargeError, WGIF_MEDIA_TYPE, imageNameFor, isAppleMobile, isAndroid, nameFromUrl, notAWorld, pickerAccept, previewFits, readCapped, readSrcParam,
 } from './opening.js';
@@ -448,11 +448,9 @@ async function openBytes(bytes: Uint8Array, name: string): Promise<void> {
     const saved = await saver.load();
     // WGIF Memory (§10): the save binds to the base world (the signing hash, which excludes
     // layers) and records the layers it was made with, so a layer change warns instead of erasing.
-    const saveWorld: SaveWorld = {
-      hash: doc.signingHash,
-      id: world.manifest.id,
-      layers: doc.layers.map((l) => ({ id: l.id, hash: world.manifest.files.find((f) => f.path === l.path)?.sha256 ?? '' })),
-    };
+    // A layer without a file entry is malformed, so buildSaveWorld throws instead of inventing
+    // a hash for it (the open fails, fail-closed, rather than two worlds comparing equal).
+    const saveWorld = buildSaveWorld(doc.signingHash, world.manifest.id, doc.layers, world.manifest.files);
     const hasRebounder = findModels(world, 'rebounder').length > 0;
     const geo = rebounderGeometry(world);
     const memory = hasRebounder ? createMemoryApi(7, geo.bounds) : null;

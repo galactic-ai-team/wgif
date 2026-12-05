@@ -314,6 +314,9 @@ A save is a JSON document with `format: "wgif-save"` and a `version`
   named objects, each an `id` plus a `[x, y, z]` triple), `scores` (named
   counters), `npc` (per-purpose NPC memory, each a serialized memory
   object), and `player` (progress counters). A section MAY be absent.
+  In v1 the `objects` section is refused outright (see below): object
+  positions are not applied on restore yet, so accepting them would
+  pretend they are saved when they are not.
 - `updated`: an ISO-8601 timestamp of the last write (for display only;
   it is never trusted for ordering or validation).
 
@@ -357,11 +360,18 @@ be at most 64 KiB (65,536 bytes) of JSON, and all slots for one world
 MUST total at most 256 KiB. An NPC memory entry MUST be at most 1 KiB
 (1,024 bytes) — the reference rebounder memory (§10.1) is under 512
 bytes, so 1 KiB is twice its size, and the cap applies to every NPC
-memory entry, not only the rebounder's. A future memory type that
-cannot fit in 1 KiB MUST declare its own cap in its spec section, with
-the reason. A player MUST refuse a save that exceeds any cap, and MUST
-refuse a save whose `objects` section names an object the world's
-manifest does not declare.
+memory entry, not only the rebounder's. The cap is enforced on the
+entry's raw JSON byte length by the save validator (and by each memory
+type's own parser, which bounds its entries well below it). A future
+memory type that cannot fit in 1 KiB MUST declare its own cap in its
+spec section, with the reason. A player MUST refuse a save that exceeds
+any cap. The `objects` section is refused in v1 in full (not just when
+it names an undeclared object): object positions are not applied on
+restore yet, so a v1 player MUST refuse any save carrying an `objects`
+section, and MUST NOT apply part of it. When object restore is built,
+the refusal is lifted and the check becomes the membership one — a
+player MUST refuse a save whose `objects` section names an object the
+world's manifest does not declare.
 
 **What is and is not allowed.** A save contains **data only**. It MAY
 record positions, scores, NPC memory and progress counters. It MUST NOT
@@ -428,7 +438,12 @@ unsigned 32-bit range; a negative, non-integer, or over-cap count
 wrong length, with a non-integer, negative, or over-255 cell. The
 parser MUST NOT coerce or normalise: it never converts a string to a
 number, fills in a missing field, clamps a value into range, or drops
-an unknown key — any deviation is a rejection. The memory applies to
+an unknown key — any deviation is a rejection. The parser bounds the
+entry well under the 1 KiB cap (a serialized rebounder memory is under
+512 bytes, and the largest schema-valid one is ~180 bytes); the save
+validator also checks the entry's raw JSON byte length against the
+1 KiB cap before the parser runs, so the cap is enforced on the entry
+itself and not only by the parser. The memory applies to
 the NPC whichever runtime drives it (rules or the ONNX clone): it
 biases where the NPC waits, not how the model thinks. A future memory
 type MUST follow the same rules — fixed-size, bounded, deterministic,
@@ -487,10 +502,12 @@ it are at different stages — the list below is the honest state of it:
   envelope checked, nothing written on reject).
 - **Planned:** the IndexedDB SaveStore (Dee's lane — the interface and
   its contract are written, the store is not); object positions applied
-  on restore (validated today, carried by the existing WorldSaver
-  instead); a multi-slot UI (the store supports several slots per
-  world; the player only uses one); memory types beyond the rebounder
-  (a city drone and a gallery guide both need a new rules behaviour
-  first — `drop` / gaze + named-target); orphan imports (an imported
-  save whose world the player has never opened is kept until that
-  world is opened, and never applied to a different world).
+  on restore (the `objects` section is refused outright in v1, and the
+  refusal is lifted when object restore is built, with the membership
+  check against the world's declared object ids); a multi-slot UI (the
+  store supports several slots per world; the player only uses one);
+  memory types beyond the rebounder (a city drone and a gallery guide
+  both need a new rules behaviour first — `drop` / gaze +
+  named-target); orphan imports (an imported save whose world the
+  player has never opened is kept until that world is opened, and never
+  applied to a different world).

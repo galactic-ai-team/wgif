@@ -62,8 +62,31 @@ export const SAVE_SLOT_BYTES = 65_536;
 /** All slots for one world together must fit this many raw JSON bytes. */
 export const SAVE_WORLD_BYTES = 262_144;
 export const SAVE_MAX_KEYS = 32;
+/** One NPC memory entry must fit this many raw JSON bytes (§10.1). The rebounder's own parser bounds it far below this (~180 bytes); the save validator checks it too, so the MUST is enforced on the entry itself and not only by the parser. */
+export const NPC_MEMORY_ENTRY_BYTES = 1_024;
 /** The slot the player uses when the person has not picked one. The reference player offers three. */
 export const DEFAULT_SLOT = 'slot-1';
+
+/**
+ * Builds the SaveWorld a save binds to: the base hash, the manifest id,
+ * and each layer's id plus the SHA-256 of that layer file's bytes.
+ * Throws if a layer has no file entry in the manifest — a layer without
+ * a file is malformed (the validator requires one, and openWorld refuses
+ * a world that fails validation), and a fake hash would make two
+ * different worlds compare equal. The throw is fail-closed: openBytes
+ * catches it and shows the error instead of opening the world.
+ */
+export function buildSaveWorld(hash: string, id: string, layers: { id: string; path: string }[], files: { path: string; sha256: string }[]): SaveWorld {
+  return {
+    hash,
+    id,
+    layers: layers.map((l) => {
+      const file = files.find((f) => f.path === l.path);
+      if (!file) throw new Error(`layer "${l.id}" has no file in the manifest`);
+      return { id: l.id, hash: file.sha256 };
+    }),
+  };
+}
 
 /**
  * Where §10 saves live, keyed to the world hash. A slot is one save.
@@ -232,11 +255,24 @@ export function importSave(bytes: Uint8Array, expectedWorldHash: string): { ok: 
   return { ok: true, json };
 }
 
-const isFiniteVec3 = (v: unknown): v is Vec3 =>
-  Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n));
-
 const isRecordOfNumbers = (v: unknown): v is Record<string, number> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v as Record<string, unknown>).every((n) => typeof n === 'number' && Number.isFinite(n));
+
+/**
+ * A record of numbers with no prototype: the scores and player progress
+ * are stored this way, so a key like "__proto__", "constructor" or
+ * "prototype" is an ordinary own property, not a prototype assignment.
+ * Only own keys are copied (a key the object inherited is not one).
+ * JSON.parse makes "__proto__" an own property and a spread copies it
+ * as one, so those keys are not exploitable today — but a null-prototype
+ * record means even a future `scores[key] = value` write with a
+ * user-controlled key cannot pollute a prototype, because there is none.
+ */
+const safeRecord = (r: Record<string, number>): Record<string, number> => {
+  const out: Record<string, number> = Object.create(null) as Record<string, number>;
+  for (const k of Object.keys(r)) if (Object.hasOwn(r, k)) out[k] = r[k]!;
+  return out;
+};
 
 const sameRecord = (a: Record<string, number>, b: Record<string, number>): boolean => {
   const ka = Object.keys(a), kb = Object.keys(b);
@@ -244,7 +280,7 @@ const sameRecord = (a: Record<string, number>, b: Record<string, number>): boole
 };
 
 const cleanRecord = (r: Record<string, number>): Record<string, number> => {
-  const out: Record<string, number> = {};
+  const out: Record<string, number> = Object.create(null) as Record<string, number>;
   for (const [k, v] of Object.entries(r)) if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
   return out;
 };
@@ -282,22 +318,31 @@ function validateSave(json: string, world: SaveWorld): { ok: true; doc: SaveDocu
     if (typeof npc !== 'object' || npc === null || Array.isArray(npc)) return { ok: false, reason: 'save npc section is not an object' };
     const npco = npc as Record<string, unknown>;
     if (Object.keys(npco).some((k) => k !== 'rebounder')) return { ok: false, reason: 'save names an NPC this player does not know' };
-    if (npco['rebounder'] !== undefined && parseMemory(JSON.stringify(npco['rebounder'])) === null) return { ok: false, reason: 'rebounder memory is malformed' };
+    if (npco['rebounder'] !== undefined) {
+      const entryJson = JSON.stringify(npco['rebounder']);
+      // §10.1: an NPC memory entry MUST be at most 1 KiB. Checked on the raw JSON before the
+      // parser runs, so the cap is enforced on the entry itself (a huge entry is refused here,
+      // not by the parser's schema).
+      if (new TextEncoder().encode(entryJson).length > NPC_MEMORY_ENTRY_BYTES) return { ok: false, reason: 'rebounder memory is over the 1 KiB entry cap' };
+      if (parseMemory(entryJson) === null) return { ok: false, reason: 'rebounder memory is malformed' };
+    }
   }
   if (s['scores'] !== undefined && !isRecordOfNumbers(s['scores'])) return { ok: false, reason: 'save scores are malformed' };
   if (s['player'] !== undefined && !isRecordOfNumbers(s['player'])) return { ok: false, reason: 'save player progress is malformed' };
-  if (s['objects'] !== undefined) {
-    const objs = s['objects'];
-    if (!Array.isArray(objs) || !objs.every((e) => typeof e === 'object' && e !== null && !Array.isArray(e) && typeof (e as Record<string, unknown>)['id'] === 'string' && (e as Record<string, unknown>)['id'] !== '' && isFiniteVec3((e as Record<string, unknown>)['position'])))
-      return { ok: false, reason: 'save objects are malformed' };
-  }
+  // Object positions are not applied on restore yet (spec §10.2: planned), so the section is
+  // refused outright in v1 — accepting positions the player ignores would pretend they are
+  // saved when they are not. When object restore is built, this becomes a membership check
+  // against the world's declared object ids (the §10 MUST), and the refusal is lifted.
+  if (s['objects'] !== undefined) return { ok: false, reason: 'save objects are not supported yet' };
   return { ok: true, doc: raw as SaveDocument, layersChanged };
 }
 
 export function createMemoryApi(seed: number, bounds: CourtBounds): MemoryApi {
   let memory: RebounderMemory = createMemory(seed);
-  let scores: Record<string, number> = {};
-  let player: Record<string, number> = {};
+  // Scores and player progress are null-prototype records (see safeRecord): a key like
+  // "__proto__" is an ordinary own property, never a prototype assignment.
+  let scores: Record<string, number> = safeRecord({});
+  let player: Record<string, number> = safeRecord({});
   let dirty = false;
   const api: MemoryApi = {
     get memory() {
@@ -315,7 +360,7 @@ export function createMemoryApi(seed: number, bounds: CourtBounds): MemoryApi {
     recordShot(outcome, shotFrom, landedAt) {
       memory = aiRecordShot(memory, outcome, shotFrom, landedAt, bounds);
       // The player's progress is the same shots, as their own counters (kept in step with the memory).
-      player = { ...player, makes: (player['makes'] ?? 0) + (outcome === 'make' ? 1 : 0), attempts: (player['attempts'] ?? 0) + 1 };
+      player = safeRecord({ ...player, makes: (player['makes'] ?? 0) + (outcome === 'make' ? 1 : 0), attempts: (player['attempts'] ?? 0) + 1 });
       dirty = true;
     },
     setScores(next) {
@@ -334,8 +379,8 @@ export function createMemoryApi(seed: number, bounds: CourtBounds): MemoryApi {
     },
     reset() {
       memory = createMemory(seed);
-      scores = {};
-      player = {};
+      scores = safeRecord({});
+      player = safeRecord({});
       dirty = false;
     },
     learnedHome(declaredHome) {
@@ -364,8 +409,8 @@ export function createMemoryApi(seed: number, bounds: CourtBounds): MemoryApi {
         const parsed = parseMemory(JSON.stringify(rebounder));
         if (parsed !== null) memory = parsed;
       }
-      scores = checked.doc.state.scores !== undefined ? { ...checked.doc.state.scores } : {};
-      player = checked.doc.state.player !== undefined ? { ...checked.doc.state.player } : {};
+      scores = checked.doc.state.scores !== undefined ? safeRecord(checked.doc.state.scores) : safeRecord({});
+      player = checked.doc.state.player !== undefined ? safeRecord(checked.doc.state.player) : safeRecord({});
       dirty = false;
       return { ok: true, layersChanged: checked.layersChanged, scores: { ...scores }, player: { ...player } };
     },

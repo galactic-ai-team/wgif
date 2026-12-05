@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkSaveEnvelope, createMemoryApi, exportSave, importSave, memorySaveStore, saveFileName, type SaveWorld } from '../src/memory.js';
+import { buildSaveWorld, checkSaveEnvelope, createMemoryApi, exportSave, importSave, memorySaveStore, saveFileName, type SaveWorld } from '../src/memory.js';
 
 const BOUNDS = { min: [-17, 0, -10] as [number, number, number], max: [17, 0, 10] as [number, number, number] };
 const HOME: [number, number, number] = [0, 0, 6];
@@ -225,5 +225,75 @@ describe('export / import a save (share an evolved copy, SPEC §10)', () => {
     expect(importSave(exported.bytes, 'e'.repeat(64)).ok).toBe(false);
     expect(importSave(new Uint8Array(65_537), WORLD.hash).ok).toBe(false);
     expect(await store.get(WORLD.hash, 'slot-1')).toBe(before);
+  });
+});
+
+describe('Dee PR #52 review fixes (REQUEST CHANGES, Dec 4)', () => {
+  // (a) The objects section is refused outright in v1: object positions are not applied on
+  // restore yet, so accepting them would pretend they are saved when they are not.
+  it('refuses a save carrying an objects section — even a well-formed one, and one naming "__proto__"', () => {
+    const api = createMemoryApi(7, BOUNDS);
+    const good = JSON.parse(api.snapshot(WORLD)) as Record<string, unknown>;
+    const withObjects = { ...good, state: { ...(good['state'] as Record<string, unknown>), objects: [{ id: 'ball', position: [9, 0.12, 1.2] }] } };
+    expect(api.restore(JSON.stringify(withObjects), WORLD)).toEqual({ ok: false, reason: 'save objects are not supported yet' });
+    const proto = { ...good, state: { ...(good['state'] as Record<string, unknown>), objects: [{ id: '__proto__', position: [0, 0, 0] }] } };
+    expect(api.restore(JSON.stringify(proto), WORLD)).toEqual({ ok: false, reason: 'save objects are not supported yet' });
+    // And a save without the section still restores.
+    expect(api.restore(api.snapshot(WORLD), WORLD).ok).toBe(true);
+  });
+
+  // (b) Scores and player progress with "__proto__", "constructor" or "prototype" keys are
+  // stored as ordinary own properties on a null-prototype record — never a prototype assignment.
+  // (The tricky keys are built with JSON.parse, which makes "__proto__" an own property — an
+  // object literal would set the prototype instead, and the key would be lost.)
+  it('keeps "__proto__" / "constructor" / "prototype" score keys as own properties, without polluting a prototype', () => {
+    const api = createMemoryApi(7, BOUNDS);
+    const good = JSON.parse(api.snapshot(WORLD)) as Record<string, unknown>;
+    const tricky = { ...good, state: { ...(good['state'] as Record<string, unknown>), scores: JSON.parse('{"__proto__": 5, "constructor": 7, "prototype": 9}') } };
+    const restored = api.restore(JSON.stringify(tricky), WORLD);
+    expect(restored.ok).toBe(true);
+    // The keys are there, as own properties — not as a replaced prototype.
+    expect(Object.hasOwn(api.scores, '__proto__')).toBe(true);
+    expect(api.scores['__proto__']).toBe(5);
+    expect(Object.hasOwn(api.scores, 'constructor')).toBe(true);
+    expect(api.scores['constructor']).toBe(7);
+    expect(Object.getPrototypeOf(api.scores)).toBe(Object.prototype);
+    // Nothing leaked onto Object.prototype (a fresh object has none of these as own keys,
+    // and its prototype is still Object.prototype).
+    expect(Object.hasOwn({}, '__proto__')).toBe(false);
+    expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    // The same keys round-trip through a snapshot without becoming a prototype assignment.
+    const fresh = createMemoryApi(7, BOUNDS);
+    expect(fresh.restore(api.snapshot(WORLD), WORLD).ok).toBe(true);
+    expect(Object.hasOwn(fresh.scores, '__proto__')).toBe(true);
+    expect(fresh.scores['__proto__']).toBe(5);
+  });
+
+  // (c) A layer without a file entry in the manifest is malformed: buildSaveWorld throws
+  // instead of inventing a hash for it (which would make two different worlds compare equal).
+  it('buildSaveWorld throws on a layer with no file entry, and hashes the layers it finds', () => {
+    const files = [
+      { path: 'layers/neon.json', sha256: 'a'.repeat(64) },
+      { path: 'layers/remix.json', sha256: 'b'.repeat(64) },
+    ];
+    expect(buildSaveWorld('c'.repeat(64), 'galactic.examples.city', [{ id: 'neon', path: 'layers/neon.json' }], files)).toEqual({
+      hash: 'c'.repeat(64),
+      id: 'galactic.examples.city',
+      layers: [{ id: 'neon', hash: 'a'.repeat(64) }],
+    });
+    expect(() => buildSaveWorld('c'.repeat(64), 'galactic.examples.city', [{ id: 'ghost', path: 'layers/ghost.json' }], files)).toThrow('layer "ghost" has no file in the manifest');
+  });
+
+  // (d) An NPC memory entry over the 1 KiB cap is refused on its raw JSON byte length, before
+  // the parser runs. (The rebounder's own parser bounds it to ~180 bytes, so this fires only
+  // for an entry that is huge before it is even schema-checked.)
+  it('refuses a rebounder memory entry over the 1 KiB cap', () => {
+    const api = createMemoryApi(7, BOUNDS);
+    const good = JSON.parse(api.snapshot(WORLD)) as Record<string, unknown>;
+    const huge = {
+      ...good,
+      state: { npc: { rebounder: { v: 1, seed: 7, makes: 0, misses: 0, miss: new Array(1000).fill(0), shot: new Array(16).fill(0) } } },
+    };
+    expect(api.restore(JSON.stringify(huge), WORLD)).toEqual({ ok: false, reason: 'rebounder memory is over the 1 KiB entry cap' });
   });
 });
