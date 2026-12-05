@@ -182,6 +182,23 @@ if (idbAvailable) {
       }
     });
   });
+
+  describe('IndexedDBStore — reads never reject (SaveStore contract)', () => {
+    // A read that cannot reach its backing is null / an empty list, never a
+    // throw. A closed connection is the failure a test can make: the
+    // transaction throws synchronously, so without the contract handling
+    // these would reject.
+    it('get/list/delete on a closed connection return null / [] / resolve', async () => {
+      const dbName = `wgif-saves-test-closed-${Date.now()}`;
+      const store = await IndexedDBStore.open(dbName);
+      await store.put(WORLD.hash, 'slot-1', validSave());
+      store.close();
+      await expect(store.get(WORLD.hash, 'slot-1')).resolves.toBeNull();
+      await expect(store.list(WORLD.hash)).resolves.toEqual([]);
+      await expect(store.delete(WORLD.hash, 'slot-1')).resolves.toBeUndefined();
+      await deleteSaveDatabase(dbName);
+    });
+  });
 } else {
   describe('IndexedDBStore', () => {
     it.skip('skipped: fake-indexeddb is not installed (npm i -D fake-indexeddb)', () => {});

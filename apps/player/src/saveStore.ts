@@ -60,24 +60,42 @@ export class IndexedDBStore implements SaveStore {
   }
 
   async list(worldHash: string): Promise<string[]> {
-    return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).index(WORLD_INDEX).getAll(worldHash);
-      req.onsuccess = () => resolve((req.result as SaveRecord[]).map((r) => r.slot).sort());
-      req.onerror = () => reject(req.error);
-    });
+    // A read that cannot reach its backing is an empty list, never a throw
+    // (SaveStore contract). That covers both a failed request and a
+    // transaction the connection cannot start (e.g. it was closed: this.db
+    // .transaction throws synchronously, caught by the outer try).
+    try {
+      return await new Promise<string[]>((resolve) => {
+        const tx = this.db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).index(WORLD_INDEX).getAll(worldHash);
+        req.onsuccess = () => resolve((req.result as SaveRecord[]).map((r) => r.slot).sort());
+        req.onerror = () => resolve([]);
+        tx.onerror = () => resolve([]);
+        tx.onabort = () => resolve([]);
+      });
+    } catch {
+      return [];
+    }
   }
 
   async get(worldHash: string, slot: string): Promise<string | null> {
-    return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(`${worldHash}/${slot}`);
-      req.onsuccess = () => {
-        const r = req.result as SaveRecord | undefined;
-        resolve(r ? r.json : null);
-      };
-      req.onerror = () => reject(req.error);
-    });
+    // A read that cannot reach its backing is null, never a throw
+    // (SaveStore contract — see list).
+    try {
+      return await new Promise<string | null>((resolve) => {
+        const tx = this.db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(`${worldHash}/${slot}`);
+        req.onsuccess = () => {
+          const r = req.result as SaveRecord | undefined;
+          resolve(r ? r.json : null);
+        };
+        req.onerror = () => resolve(null);
+        tx.onerror = () => resolve(null);
+        tx.onabort = () => resolve(null);
+      });
+    } catch {
+      return null;
+    }
   }
 
   async put(worldHash: string, slot: string, json: string): Promise<void> {
@@ -113,12 +131,19 @@ export class IndexedDBStore implements SaveStore {
   }
 
   async delete(worldHash: string, slot: string): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const tx = this.db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(`${worldHash}/${slot}`);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
-    });
+    // A delete that cannot reach its backing is a no-op, never a throw
+    // (SaveStore contract — see list).
+    try {
+      await new Promise<void>((resolve) => {
+        const tx = this.db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).delete(`${worldHash}/${slot}`);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      });
+    } catch {
+      // e.g. the connection was closed: nothing to delete.
+    }
   }
 
   /** Closes the underlying connection (tests call this; the player keeps it open). */

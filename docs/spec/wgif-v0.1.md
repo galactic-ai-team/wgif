@@ -499,10 +499,12 @@ it are at different stages — the list below is the honest state of it:
   home wired into the rebounder at world open; the in-memory SaveStore
   (the reference player uses one slot, `slot-1`); export and import of
   a save as a `.wgif-save` file (byte cap checked before parsing,
-  envelope checked, nothing written on reject).
-- **Planned:** the IndexedDB SaveStore (Dee's lane — the interface and
-  its contract are written, the store is not); object positions applied
-  on restore (the `objects` section is refused outright in v1, and the
+  envelope checked, nothing written on reject); the IndexedDB SaveStore
+  (Dee's lane — keyed `${worldHash}/${slot}`, the 256 KiB per-world cap
+  enforced inside the readwrite transaction, an in-memory fallback when
+  IndexedDB is missing or blocked; the reference player now persists
+  through it, so the rebounder memory survives a reload).
+- **Planned:** object positions applied on restore (the `objects` section is refused outright in v1, and the
   refusal is lifted when object restore is built, with the membership
   check against the world's declared object ids); a multi-slot UI (the
   store supports several slots per world; the player only uses one);
