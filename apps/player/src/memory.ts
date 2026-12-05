@@ -166,8 +166,25 @@ export function memorySaveStore(): SaveStore {
   };
 }
 
-/** The store to use: in-memory for now. Dee extends this to try IndexedDB first (mirroring `openStateStore` in save.ts) with the memory store as the fallback. Never rejects. */
+/**
+ * The store to use: IndexedDB when the browser provides it, with the
+ * in-memory store as the fallback (private mode, old browser, blocked
+ * open). Never rejects: an IndexedDB failure logs a warning and falls
+ * back, so the player always has a working store.
+ *
+ * The `./saveStore.js` import is dynamic so the IndexedDB code lands in a
+ * deferred chunk (Vite emits a chunk for it) and does not lengthen the
+ * initial bundle.
+ */
 export async function openSaveStore(): Promise<SaveStore> {
+  if (typeof indexedDB !== 'undefined') {
+    try {
+      const { IndexedDBStore } = await import('./saveStore.js');
+      return await IndexedDBStore.open();
+    } catch (e) {
+      console.warn('WGIF Player: IndexedDB unavailable, using in-memory save store', e);
+    }
+  }
   return memorySaveStore();
 }
 

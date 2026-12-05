@@ -297,3 +297,48 @@ describe('Dee PR #52 review fixes (REQUEST CHANGES, Dec 4)', () => {
     expect(api.restore(JSON.stringify(huge), WORLD)).toEqual({ ok: false, reason: 'rebounder memory is over the 1 KiB entry cap' });
   });
 });
+
+describe('adversarial saves — Infinity and atomicity (Dee, post-#52)', () => {
+  // JSON has no Infinity literal, but `1e999` parses to Infinity in every engine. Without a
+  // test, a regression that loosens the finite check in isRecordOfNumbers would not be caught.
+  it('rejects Infinity encoded as 1e999 in scores and in player progress', () => {
+    const api = createMemoryApi(7, BOUNDS);
+    const good = JSON.parse(api.snapshot(WORLD)) as Record<string, unknown>;
+    const evilScores = { ...good, state: { ...(good['state'] as Record<string, unknown>), scores: JSON.parse('{"points": 1e999}') } };
+    expect(api.restore(JSON.stringify(evilScores), WORLD)).toEqual({ ok: false, reason: 'save scores are malformed' });
+    const evilPlayer = { ...good, state: { ...(good['state'] as Record<string, unknown>), player: JSON.parse('{"makes": 1e999}') } };
+    expect(api.restore(JSON.stringify(evilPlayer), WORLD)).toEqual({ ok: false, reason: 'save player progress is malformed' });
+  });
+
+  // Every rejection in one run: after each, memory/scores/player must be identical to baseline.
+  // A partial apply (one section saved, another ignored) or a mid-validation throw that leaves
+  // half-applied state would be caught here. Nova's tests check specific rejections in
+  // isolation; this one exercises the atomicity claim end to end.
+  it('every rejected save leaves memory, scores and player progress identical to before', () => {
+    const api = createMemoryApi(7, BOUNDS);
+    api.recordShot('make', [8.2, 1.7, 0], null);
+    api.recordShot('miss', [8.2, 1.7, 0], [-15, 0.12, -8]);
+    api.setScores({ 'court-shootout.highScore': 12 });
+    // snapshot() zeroes dirty and re-serializes; it does not mutate memory, scores or player.
+    const good = JSON.parse(api.snapshot(WORLD)) as Record<string, unknown>;
+    const baselineMemory = api.memory;
+    const baselineScores = api.scores;
+    const baselinePlayer = api.player;
+    const goodState = good['state'] as Record<string, unknown>;
+    const attacks: string[] = [
+      'not json',
+      JSON.stringify({ ...good, world: { ...(good['world'] as Record<string, unknown>), hash: 'e'.repeat(64) } }),
+      JSON.stringify({ ...good, version: 2 }),
+      JSON.stringify({ ...good, state: { npc: { rebounder: { v: 1, seed: 7, makes: 0, misses: -1, miss: new Array(16).fill(0), shot: new Array(16).fill(0) } } } }),
+      JSON.stringify({ ...good, state: { ...goodState, objects: [{ id: 'ball', position: [0, 0, 0] }] } }),
+      JSON.stringify({ ...good, state: { ...goodState, scores: JSON.parse('{"points": 1e999}') } }),
+      JSON.stringify({ ...good, state: { ...goodState, extraSection: 'not allowed' } }),
+    ];
+    for (const attack of attacks) {
+      expect(api.restore(attack, WORLD).ok).toBe(false);
+      expect(api.memory).toEqual(baselineMemory);
+      expect(api.scores).toEqual(baselineScores);
+      expect(api.player).toEqual(baselinePlayer);
+    }
+  });
+});
