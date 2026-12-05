@@ -3,18 +3,21 @@ import type { Vec3 } from '@wgif/format';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { parseGlb } from './glb.js';
-import type { GameState } from './interactions.js';
+import type { GameState, VehicleDef } from './interactions.js';
 import { QualityGovernor } from './quality.js';
 import { mergeStatic, type MergeStats } from './merge.js';
+import { isSky, sceneBounds } from './sky.js';
 import { createRuntime, findNodes, nodeName, type SceneColliders } from './sceneBridge.js';
 import type { AgentBody } from './sim/agents.js';
 import { LAYER_SOLID, newRayHit } from './sim/colliders.js';
+import type { DriveInput, Vehicle } from './sim/vehicle.js';
 import { IDLE_INPUT, type Grabbable, type PlayerInput, type RuntimeEvent, type WorldRuntime } from './sim/runtime.js';
 import { WorldOpenError, type WorldDocument } from './world.js';
 
 export { parseGlb } from './glb.js';
 
-export type ControlMode = 'orbit' | 'walk';
+/** `drive` puts the visitor behind the wheel of the world's vehicle with a chase camera. */
+export type ControlMode = 'orbit' | 'walk' | 'drive';
 
 /** What the viewer needs from the input layer each frame. */
 export interface InputSource {
@@ -36,6 +39,25 @@ interface Dynamic {
   blob: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
 }
 
+/** A vehicle and the nodes that draw it. */
+interface Ride {
+  vehicle: Vehicle;
+  def: VehicleDef;
+  node: THREE.Object3D;
+  front: THREE.Object3D[];
+  rear: THREE.Object3D[];
+  blob: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  /** Footprint of the body, for its contact shadow. */
+  size: THREE.Vector3;
+}
+
+/** Something a world brings that the viewer draws every frame (an audio visual). */
+export interface FrameExtra {
+  /** Advances it; returns true while it needs frames drawn. */
+  update(dt: number): boolean;
+  dispose(): void;
+}
+
 interface Flash {
   material: THREE.MeshStandardMaterial;
   base: THREE.Color;
@@ -45,6 +67,8 @@ interface Flash {
 
 const ARC_POINTS = 48;
 const FLASH_SEC = 0.8;
+/** A picture is a texture of at most ~1000 px: rendering it above 1.5 device pixels per CSS pixel only costs fill rate. */
+const PICTURE_MAX_PIXEL_RATIO = 1.5;
 const ray = newRayHit();
 
 /**
@@ -73,13 +97,26 @@ export class WorldViewer {
   private world: THREE.Group | null = null;
   private readonly bodies = new Map<string, THREE.Object3D>();
   private dynamics: Dynamic[] = [];
+  private rides: Ride[] = [];
+  /** The vehicle orbit centres on: the last one driven, else the first. */
+  private focus: Ride | null = null;
+  /** The look point the chase camera eases toward. */
+  private readonly chaseLook = new THREE.Vector3();
+  /** Driver controls, read every frame in drive mode (see DriveControls). */
+  driveSource: { readonly drive: DriveInput } | null = null;
   private flashes: Flash[] = [];
+  private extras: FrameExtra[] = [];
+  /** An exact camera for snapshots (a photo world's turned view), instead of the overview formula. */
+  private snapPose: { position: THREE.Vector3; target: THREE.Vector3; fov: number } | null = null;
   private overview = { position: new THREE.Vector3(0, 4.7, 14), target: new THREE.Vector3(0, 1, 0) };
   /** What the overview frames (side it is seen from, width across), so a snapshot can frame it for its own shape. */
   private framing = { side: new THREE.Vector3(0, 0, 1), width: 10 };
   private eyeY = 0;
   private renderFrames = 2;
   private shadowsDirty = true;
+  /** A picture world (see photo/player.ts): flat unlit surfaces, so no shadow pass, a lower resolution cap and damped orbit even on phones. */
+  private pictureWorld = false;
+  private readonly coarse: boolean;
   /** The camera as last drawn, so a walker standing still costs no frames. */
   private readonly lastView = new Float64Array(16);
   private renderedLastFrame = false;
@@ -87,13 +124,16 @@ export class WorldViewer {
   private readonly blobTexture = blobTexture();
   /** Draw calls saved by merging the static world (PERF.md fix #1), for the perf overlay. */
   merged: MergeStats = { before: 0, after: 0 };
+  /** Bumped by every load(), so a parse that finishes after a newer load started is dropped. */
+  private loadSeq = 0;
 
   constructor(private readonly host: HTMLElement, private readonly input: InputSource) {
     const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+    this.coarse = coarse;
     const dpr = window.devicePixelRatio || 1;
     this.quality = new QualityGovernor({ devicePixelRatio: dpr, mobile: coarse });
-    // PERF.md fix #5: MSAA is expensive on dense (mostly phone) screens, where it also matters least.
-    this.renderer = new THREE.WebGLRenderer({ antialias: dpr < 2, powerPreference: 'high-performance' });
+    // PERF.md fix #5: MSAA is expensive on dense (mostly phone) screens, where it also matters least. Touch devices never get it.
+    this.renderer = new THREE.WebGLRenderer({ antialias: dpr < 2 && !coarse, powerPreference: 'high-performance' });
     // Dee's mobile item 1: never render above 2x. The quality governor may only go lower from here.
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -160,11 +200,16 @@ export class WorldViewer {
     if (!this.world) return null;
     // Framed like the landscape overview (70° vertical field, whole world across), whatever shape the screen is.
     const aspect = width / height;
-    const camera = new THREE.PerspectiveCamera(70, aspect, this.camera.near, this.camera.far);
-    const reach = Math.max(2, (this.framing.width / 2 / (Math.tan(THREE.MathUtils.degToRad(35)) * Math.min(Math.max(aspect, 0.4), 1.6))) * 1.05);
-    const tilt = THREE.MathUtils.degToRad(30);
-    camera.position.copy(this.overview.target).addScaledVector(this.framing.side, Math.cos(tilt) * reach).add(new THREE.Vector3(0, Math.sin(tilt) * reach, 0));
-    camera.lookAt(this.overview.target);
+    const camera = new THREE.PerspectiveCamera(this.snapPose?.fov ?? 70, aspect, this.camera.near, this.camera.far);
+    if (this.snapPose) {
+      camera.position.copy(this.snapPose.position);
+      camera.lookAt(this.snapPose.target);
+    } else {
+      const reach = Math.max(2, (this.framing.width / 2 / (Math.tan(THREE.MathUtils.degToRad(35)) * Math.min(Math.max(aspect, 0.4), 1.6))) * 1.05);
+      const tilt = THREE.MathUtils.degToRad(30);
+      camera.position.copy(this.overview.target).addScaledVector(this.framing.side, Math.cos(tilt) * reach).add(new THREE.Vector3(0, Math.sin(tilt) * reach, 0));
+      camera.lookAt(this.overview.target);
+    }
     camera.updateProjectionMatrix();
     const shown = { markers: this.markers.visible, arc: this.arc.visible };
     const ratio = this.renderer.getPixelRatio();
@@ -195,36 +240,59 @@ export class WorldViewer {
     return out;
   }
 
-  /** Loads a world's scene and starts its simulation from the given state. */
-  async load(doc: WorldDocument, state: GameState): Promise<{ runtime: WorldRuntime; built: SceneColliders }> {
+  /**
+   * Loads a world's scene and starts its simulation from the given state. Returns null, changing
+   * nothing, when a newer load() started while this scene was being parsed: parses can finish out
+   * of order, and the older one must not replace the newer world. Throws, also changing nothing,
+   * when the scene cannot be read: the open world stays on screen.
+   */
+  async load(doc: WorldDocument, state: GameState): Promise<{ runtime: WorldRuntime; built: SceneColliders } | null> {
     const bytes = doc.world.files[doc.world.manifest.entry.scene];
     if (!bytes) throw new WorldOpenError('Scene file missing');
+    const seq = ++this.loadSeq;
     let group: THREE.Group;
     try {
       group = await parseGlb(bytes);
     } catch (e) {
+      if (seq !== this.loadSeq) return null;
       throw new WorldOpenError(`The scene could not be read: ${(e as Error).message ?? e}`);
+    }
+    if (seq !== this.loadSeq) {
+      disposeTree(group, this.blobGeometry, this.blobTexture);
+      return null;
+    }
+    group.updateWorldMatrix(true, true);
+    let made: ReturnType<typeof createRuntime>;
+    try {
+      made = createRuntime(doc, group, state);
+    } catch (e) {
+      disposeTree(group, this.blobGeometry, this.blobTexture);
+      throw e;
     }
     this.unload();
     this.world = group;
     this.scene.add(group);
-    group.updateWorldMatrix(true, true);
-    const made = createRuntime(doc, group, state);
     this.runtime = made.runtime;
 
     group.traverse((o) => {
       const mesh = o as THREE.Mesh;
       if (!mesh.isMesh) return;
       const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      mesh.castShadow = !materials.some((m) => m.transparent);
-      mesh.receiveShadow = true;
+      const sky = isSky(mesh);
+      mesh.castShadow = !sky && !materials.some((m) => m.transparent);
+      mesh.receiveShadow = !sky;
     });
     for (const object of made.runtime.objects.values()) this.bind(object, group);
+    for (const def of doc.interactions.vehicles) {
+      const vehicle = made.runtime.vehicles.get(def.id);
+      if (vehicle) this.bindVehicle(vehicle, def, group);
+    }
     // PERF.md fix #1: what never moves becomes a few draw calls. Objects and the props that light up keep their own nodes.
-    const keep = new Set<string>([...doc.interactions.objects.map((o) => o.node ?? o.id), ...made.built.props]);
-    this.merged = mergeStatic(group, (o) => keep.has(nodeName(o)));
+    const keep = new Set<string>([...doc.interactions.objects.map((o) => o.node ?? o.id), ...made.built.props, ...doc.interactions.audio.flatMap((a) => a.react.map((r) => r.node)), ...doc.interactions.photos.flatMap((ph) => [ph.node, ...ph.alsoNodes])]);
+    // A world's own sky (extras.wgif.role "sky") stays out of the overview framing and the shadow box.
+    const box = sceneBounds(group);
+    this.merged = mergeStatic(group, (o) => keep.has(nodeName(o)) || isSky(o));
 
-    const box = new THREE.Box3().setFromObject(group);
     if (box.isEmpty()) box.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
     const center = box.getCenter(new THREE.Vector3());
     const radius = Math.max(1, box.getSize(new THREE.Vector3()).length() / 2);
@@ -252,9 +320,53 @@ export class WorldViewer {
     this.overview.target.set(center.x, box.min.y + size.y * 0.25, center.z);
     this.overview.position.copy(this.overview.target).addScaledVector(side, Math.cos(tilt) * reach).add(new THREE.Vector3(0, Math.sin(tilt) * reach, 0));
     this.orbit.maxDistance = Math.max(radius * 4, reach * 2);
+    this.orbit.minDistance = 0;
+    // A world with a vehicle is about the vehicle: orbit and its preview centre on it.
+    const ride = (this.focus = this.rides[0] ?? null);
+    if (ride) {
+      const v = ride.vehicle;
+      const carSide = new THREE.Vector3(spawn[0] - v.pos[0], 0, spawn[2] - v.pos[2]);
+      if (carSide.lengthSq() < 1e-6) carSide.set(0.6, 0, 1);
+      this.framing = { side: carSide.normalize(), width: Math.max(8, ride.size.z * 2.1) };
+      this.focusVehicle(ride, carSide);
+      this.orbit.minDistance = Math.max(2, ride.size.z * 0.6);
+    }
+    // A world with a music visualizer (and no vehicle) is about the visualizer: the overview frames it.
+    const vis = ride ? null : doc.interactions.audio.find((a) => a.visualizer)?.visualizer;
+    if (vis) {
+      const w = vis.radius * 2.7, at = new THREE.Vector3(vis.center[0], Math.max(box.min.y + 0.5, vis.center[1] - 0.6), vis.center[2]);
+      // From outside the ring: the formula fits its width, the floor keeps the near bars from filling a wide screen.
+      const r = Math.max(vis.radius * 2.3, (w / 2 / (Math.tan(THREE.MathUtils.degToRad(35)) * Math.min(aspect, 1.6))) * 0.9);
+      this.framing = { side: side.clone(), width: w };
+      this.overview.target.copy(at);
+      this.overview.position.copy(at).addScaledVector(side, Math.cos(tilt) * r).add(new THREE.Vector3(0, Math.sin(tilt) * r, 0));
+    }
+    // A picture rebuilt in 3D starts from the eye it was taken from (so it first looks just like
+    // the picture) and orbits around its middle distance; its preview is a small turn to one side.
+    const photo = ride || vis ? null : doc.interactions.photos[0];
+    this.snapPose = null;
+    this.setPictureWorld(!!photo);
+    if (photo) {
+      const focus = new THREE.Vector3(...photo.focus);
+      const eye = photo.eye ? new THREE.Vector3(...photo.eye) : focus.clone().addScaledVector(side, 6);
+      if (eye.distanceToSquared(focus) < 1e-4) eye.z += 4;
+      // A little behind the eye, so the picture's edges show and it reads as an object.
+      const back = eye.clone().sub(focus).multiplyScalar(1.12);
+      this.overview.target.copy(focus);
+      this.overview.position.copy(focus).add(back);
+      const flatSide = new THREE.Vector3(back.x, 0, back.z);
+      this.framing = { side: flatSide.lengthSq() > 1e-6 ? flatSide.normalize() : side.clone(), width };
+      const turn = back.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(-22));
+      turn.applyAxisAngle(new THREE.Vector3().crossVectors(turn, new THREE.Vector3(0, 1, 0)).normalize(), THREE.MathUtils.degToRad(6));
+      this.snapPose = { position: focus.clone().add(turn.multiplyScalar(1.15)), target: focus.clone(), fov: 50 };
+      this.orbit.minDistance = Math.max(0.5, back.length() * 0.25);
+      this.orbit.maxDistance = Math.max(this.orbit.maxDistance, back.length() * 4);
+    }
+    if (this.mode === 'drive' && !made.runtime.drive()) this.mode = 'orbit';
+    this.orbit.enabled = this.mode === 'orbit';
     made.runtime.playerEnabled = this.mode === 'walk';
     if (this.mode === 'walk') this.eyeY = made.runtime.player.eye[1];
-    else this.resetCamera();
+    else if (this.mode === 'orbit') this.resetCamera();
     this.resize();
     this.invalidate(true);
     return made;
@@ -268,17 +380,75 @@ export class WorldViewer {
     this.invalidate();
   }
 
+  /** The open world's scene graph (null when none is open). */
+  get worldRoot(): THREE.Group | null {
+    return this.world;
+  }
+
+  /** Adds a per-frame extra for the open world; it is disposed when the world closes. */
+  attach(extra: FrameExtra): void {
+    this.extras.push(extra);
+    this.invalidate();
+  }
+
+  /**
+   * A picture world draws one unlit surface that needs no shadows, so the shadow pass goes and the
+   * pixel ratio is capped at PICTURE_MAX_PIXEL_RATIO. Damping stays on for phones too: with the finger
+   * lifted the picture keeps turning for a moment instead of stopping dead, which reads as smoother.
+   */
+  private setPictureWorld(on: boolean): void {
+    const changed = on !== this.pictureWorld;
+    this.pictureWorld = on;
+    this.orbit.enableDamping = on || !this.coarse;
+    if (changed) this.applyQuality();
+  }
+
+  /** The quality step now (0 best), so per-frame extras can drop optional work on a slow device. */
+  get qualityLevel(): number {
+    return this.quality.level;
+  }
+
+  /** Slow automatic orbit in orbit view (OrbitControls autoRotateSpeed: 2 = one turn in 30 s), 0 = off. */
+  setAutoRotate(speed: number): void {
+    this.orbit.autoRotate = speed !== 0;
+    this.orbit.autoRotateSpeed = speed;
+    this.invalidate();
+  }
+
+  /** Where orbit view is centred (for tests and the host). */
+  get orbitTarget(): Vec3 {
+    const t = this.orbit.target;
+    return [t.x, t.y, t.z];
+  }
+
+  /** True when the open world has something to drive. */
+  get canDrive(): boolean {
+    return this.rides.length > 0;
+  }
+
   setMode(mode: ControlMode): void {
     if (mode === this.mode) return;
-    this.mode = mode;
     const rt = this.runtime;
+    if (mode === 'drive' && !rt?.drive()) return;
+    const from = this.mode;
+    this.mode = mode;
     this.orbit.enabled = mode === 'orbit';
     if (rt) {
-      if (mode === 'orbit') rt.drop();
+      if (mode !== 'walk') rt.drop();
       rt.playerEnabled = mode === 'walk';
       if (mode === 'walk') this.eyeY = rt.player.eye[1];
+      if (mode !== 'drive') rt.drive(null);
     }
-    if (mode === 'orbit') this.resetCamera();
+    const ride = this.rides.find((r) => r.vehicle.id === rt?.driving) ?? this.focus;
+    if (ride) this.focus = ride;
+    if (mode === 'drive' && ride) {
+      this.chaseLook.copy(this.lookPoint(ride.vehicle, ride.vehicle.yaw, ride.vehicle.pos));
+    } else if (mode === 'orbit' && from === 'drive' && ride) {
+      // Out of the car: orbit it where it stopped, starting from the chase view.
+      this.focusVehicle(ride, this.camera.position.clone().sub(vecOf(ride.vehicle.pos)).setY(0));
+      this.orbit.target.copy(this.overview.target);
+      this.orbit.update();
+    } else if (mode === 'orbit') this.resetCamera();
     this.invalidate();
     this.hooks.onModeChange?.(mode);
   }
@@ -326,21 +496,16 @@ export class WorldViewer {
   }
 
   private unload(): void {
+    for (const extra of this.extras) extra.dispose();
+    this.extras = [];
+    this.setAutoRotate(0);
     for (const flash of this.flashes) flash.material.dispose();
     this.flashes = [];
     this.dynamics = [];
+    this.rides = [];
+    this.focus = null;
     this.bodies.clear();
-    for (const root of [this.dynamicRoot, this.world]) {
-      root?.traverse((o) => {
-        const mesh = o as THREE.Mesh;
-        if (mesh.geometry !== this.blobGeometry) mesh.geometry?.dispose();
-        const material = mesh.material as THREE.Material | THREE.Material[] | undefined;
-        for (const m of Array.isArray(material) ? material : material ? [material] : []) {
-          for (const value of Object.values(m)) if ((value as THREE.Texture | null)?.isTexture) (value as THREE.Texture).dispose();
-          m.dispose();
-        }
-      });
-    }
+    for (const root of [this.dynamicRoot, this.world]) if (root) disposeTree(root, this.blobGeometry, this.blobTexture);
     this.dynamicRoot.clear();
     if (this.world) this.scene.remove(this.world);
     this.world = null;
@@ -366,6 +531,88 @@ export class WorldViewer {
     const blob = this.blob();
     this.dynamicRoot.add(blob);
     this.dynamics.push({ object, pivot, blob });
+  }
+
+  /**
+   * Ties a vehicle to its node. The node moves to the dynamic root (its origin is the ground point
+   * under the body, authored facing -Z), so the static merge and the shadow map leave it alone.
+   */
+  private bindVehicle(vehicle: Vehicle, def: VehicleDef, world: THREE.Group): void {
+    const node = findNodes(world, def.node)[0];
+    if (!node) return;
+    this.dynamicRoot.attach(node);
+    node.position.set(0, 0, 0);
+    node.rotation.set(0, 0, 0);
+    node.updateMatrixWorld(true);
+    const size = new THREE.Box3().setFromObject(node).getSize(new THREE.Vector3());
+    node.traverse((o) => (o.castShadow = false));
+    const wheels = (names: string[]): THREE.Object3D[] =>
+      names.flatMap((n) => findNodes(node, n)).map((w) => {
+        w.userData.wgifBase = w.quaternion.clone();
+        return w;
+      });
+    const blob = this.blob();
+    blob.material.opacity = 0.6;
+    this.dynamicRoot.add(blob);
+    this.rides.push({ vehicle, def, node, front: wheels(def.wheels.front), rear: wheels(def.wheels.rear), blob, size });
+  }
+
+  /** Draws a vehicle where the simulation has it. Returns true when it moved. */
+  private syncRide(rt: WorldRuntime, ride: Ride): boolean {
+    const v = ride.vehicle, a = rt.alpha, n = ride.node;
+    const x = v.prev[0] + (v.pos[0] - v.prev[0]) * a, y = v.prev[1] + (v.pos[1] - v.prev[1]) * a, z = v.prev[2] + (v.pos[2] - v.prev[2]) * a;
+    const yaw = v.prevYaw + (v.yaw - v.prevYaw) * a, pitch = v.prevPitch + (v.pitch - v.prevPitch) * a;
+    const moved = n.position.x !== x || n.position.y !== y || n.position.z !== z || n.rotation.y !== yaw || n.rotation.x !== pitch || v.moving;
+    if (!moved && ride.blob.visible) return false;
+    n.position.set(x, y, z);
+    // For a body facing -Z, a positive turn about +X lifts the nose: positive pitch is nose up.
+    n.rotation.set(pitch, yaw, 0, 'YXZ');
+    for (const w of ride.front) w.quaternion.copy(w.userData.wgifBase as THREE.Quaternion).multiply(q1.setFromAxisAngle(Y_AXIS, v.steer)).multiply(q2.setFromAxisAngle(X_AXIS, -v.wheelSpin));
+    for (const w of ride.rear) w.quaternion.copy(w.userData.wgifBase as THREE.Quaternion).multiply(q2.setFromAxisAngle(X_AXIS, -v.wheelSpin));
+    const b = ride.blob;
+    b.visible = true;
+    b.position.set(x, y + 0.015, z);
+    b.rotation.y = yaw;
+    b.scale.set(ride.size.x * 1.35, 1, ride.size.z * 1.2);
+    return true;
+  }
+
+  /** Where the chase camera looks: a little ahead of the body, above the roof line. */
+  private lookPoint(v: Vehicle, yaw: number, pos: ArrayLike<number>): THREE.Vector3 {
+    return lookAt.set(pos[0]! - Math.sin(yaw) * 1.5, pos[1]! + 1.1, pos[2]! - Math.cos(yaw) * 1.5);
+  }
+
+  /** Chase camera: behind and above the driven vehicle, easing after it, never through a wall. */
+  private chase(rt: WorldRuntime, dt: number): void {
+    const ride = this.rides.find((r) => r.vehicle.id === rt.driving);
+    if (!ride) return;
+    const v = ride.vehicle, n = ride.node, cam = ride.def.camera;
+    const yaw = n.rotation.y;
+    // Reversing swings the view round only a little: the camera stays behind the car.
+    const back = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
+    const pivot = new THREE.Vector3(n.position.x, n.position.y + cam.height * 0.5, n.position.z);
+    const want = pivot.clone().addScaledVector(back, cam.distance).add(new THREE.Vector3(0, cam.height * 0.5, 0));
+    const dir = want.clone().sub(pivot), dist = dir.length();
+    dir.divideScalar(dist);
+    if (rt.colliders.raycast(pivot.x, pivot.y, pivot.z, dir.x, dir.y, dir.z, dist, LAYER_SOLID, ray)) want.copy(pivot).addScaledVector(dir, Math.max(0.5, ray.t - 0.3));
+    const k = 1 - Math.exp(-dt * (v.bumped ? 3 : 5));
+    this.camera.position.lerp(want, k);
+    if (rt.colliders.raycast(this.camera.position.x, this.camera.position.y + 2, this.camera.position.z, 0, -1, 0, 4, LAYER_SOLID, ray) && this.camera.position.y < ray.y + 0.4) {
+      this.camera.position.y = ray.y + 0.4;
+    }
+    this.chaseLook.lerp(this.lookPoint(v, yaw, [n.position.x, n.position.y, n.position.z]), 1 - Math.exp(-dt * 10));
+    this.camera.lookAt(this.chaseLook);
+  }
+
+  /** Centres the orbit overview on a vehicle where it stands, seen from `from` (a direction on the ground). */
+  private focusVehicle(ride: Ride, from: THREE.Vector3): void {
+    const v = ride.vehicle;
+    const dir = from.lengthSq() > 1e-6 ? from.clone().normalize() : new THREE.Vector3(0.6, 0, 1).normalize();
+    const reach = Math.max(5, ride.size.z * 1.9);
+    const tilt = THREE.MathUtils.degToRad(22);
+    this.overview.target.set(v.pos[0], v.pos[1] + ride.size.y * 0.45, v.pos[2]);
+    this.overview.position.copy(this.overview.target).addScaledVector(dir, Math.cos(tilt) * reach).add(new THREE.Vector3(0, Math.sin(tilt) * reach, 0));
+    this.framing.side.copy(dir);
   }
 
   /** A simple stand-in figure for an agent: a capsule with a visor showing which way it faces. */
@@ -415,12 +662,19 @@ export class WorldViewer {
         const [yaw, pitch] = this.input.consumeLook();
         if (yaw !== 0 || pitch !== 0) rt.player.look(yaw, pitch);
       }
+      if (this.mode === 'drive') {
+        const d = this.driveSource?.drive;
+        rt.driveInput.throttle = d?.throttle ?? 0;
+        rt.driveInput.steer = d?.steer ?? 0;
+        rt.driveInput.brake = d?.brake ?? false;
+      }
       rt.update(dt, walking ? this.input.input : IDLE_INPUT);
       active = this.sync(rt, dt);
       this.hooks.onFrame?.(rt, rt.drain(), dt);
     }
     if (this.mode === 'orbit' && this.orbit.update()) active = true;
     if (this.animateFlashes(dt)) active = true;
+    for (const extra of this.extras) if (extra.update(dt)) active = true;
     // Idle render: a walker standing still in a still world costs no frames, just like orbit view.
     this.camera.updateMatrixWorld();
     if (!sameMatrix(this.lastView, this.camera.matrixWorld.elements)) active = true;
@@ -468,10 +722,26 @@ export class WorldViewer {
       for (const [role, figure] of this.bodies) {
         if (rt.bodies.some((b) => b.role === role)) continue;
         this.dynamicRoot.remove(figure);
+        disposeTree(figure, this.blobGeometry, this.blobTexture);
         this.bodies.delete(role);
         moving = true;
       }
     }
+
+    for (const ride of this.rides) {
+      const was = this.mode === 'orbit' && ride === this.focus ? ride.node.position.clone() : null;
+      if (!this.syncRide(rt, ride)) continue;
+      moving = true;
+      // Orbit follows the car it centres on while it rolls to a stop after the driver got out.
+      if (was) {
+        const d = ride.node.position.clone().sub(was);
+        this.orbit.target.add(d);
+        this.camera.position.add(d);
+        this.overview.target.add(d);
+        this.overview.position.add(d);
+      }
+    }
+    if (this.mode === 'drive') this.chase(rt, dt);
 
     if (this.mode === 'walk') {
       const eye = rt.player.eyeInto(eyeAt);
@@ -533,8 +803,8 @@ export class WorldViewer {
 
   private applyQuality(): void {
     const q = this.quality.settings;
-    this.renderer.setPixelRatio(q.pixelRatio);
-    this.sun.castShadow = q.shadows;
+    this.renderer.setPixelRatio(this.pictureWorld ? Math.min(q.pixelRatio, PICTURE_MAX_PIXEL_RATIO) : q.pixelRatio);
+    this.sun.castShadow = q.shadows && !this.pictureWorld;
     if (this.sun.shadow.mapSize.x !== q.shadowMapSize) {
       this.sun.shadow.mapSize.set(q.shadowMapSize, q.shadowMapSize);
       this.sun.shadow.map?.dispose();
@@ -585,8 +855,30 @@ export class WorldViewer {
 }
 
 const axis = new THREE.Vector3();
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const X_AXIS = new THREE.Vector3(1, 0, 0);
+const q1 = new THREE.Quaternion();
+const q2 = new THREE.Quaternion();
+const lookAt = new THREE.Vector3();
+const vecOf = (p: ArrayLike<number>): THREE.Vector3 => new THREE.Vector3(p[0], p[1], p[2]);
 const eyeAt: Vec3 = [0, 0, 0];
 const glow = new THREE.Color(1, 0.62, 0.12);
+
+/**
+ * Frees what is under `root` on the GPU: geometries, materials and their textures. The contact
+ * shadow's geometry and alpha texture are shared by every blob of every world and stay.
+ */
+function disposeTree(root: THREE.Object3D, sharedGeometry: THREE.BufferGeometry, sharedTexture: THREE.Texture): void {
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (mesh.geometry !== sharedGeometry) mesh.geometry?.dispose();
+    const material = mesh.material as THREE.Material | THREE.Material[] | undefined;
+    for (const m of Array.isArray(material) ? material : material ? [material] : []) {
+      for (const value of Object.values(m)) if ((value as THREE.Texture | null)?.isTexture && value !== sharedTexture) (value as THREE.Texture).dispose();
+      m.dispose();
+    }
+  });
+}
 
 function sameMatrix(a: Float64Array, b: ArrayLike<number>): boolean {
   for (let i = 0; i < 16; i++) if (a[i] !== b[i]) return false;

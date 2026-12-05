@@ -11,6 +11,7 @@ import path from "node:path";
 import {
   checkBudgets,
   checkPhaseOneBudgets,
+  entryBudget,
   checkSpecLimits,
   computeInitialFiles,
   formatBytes,
@@ -92,6 +93,7 @@ const BUDGETS: Budgets = {
   worldTotalBytes: 1024,
   worldEntryBytes: { "preview.png": 256 },
   worldEntryDefaultBytes: 512,
+  audioEntryBytes: 8192,
   playerInitialJsGzipBytes: 1024,
   playerDeferredChunkGzipBytes: 512,
   playerDistGzipBytes: 4096,
@@ -280,6 +282,7 @@ describe("checkBudgets", () => {
         jsInitialGzip: 2048,
         jsDeferredGzip: 0,
         wasmGzip: 0,
+        worldsBytes: 0,
         totalGzip: 2048,
         manifestFound: true,
       },
@@ -302,6 +305,7 @@ describe("checkBudgets", () => {
         jsInitialGzip: 0,
         jsDeferredGzip: 900,
         wasmGzip: 0,
+        worldsBytes: 0,
         totalGzip: 900,
         manifestFound: true,
       },
@@ -322,6 +326,7 @@ describe("checkBudgets", () => {
         jsInitialGzip: 0,
         jsDeferredGzip: 0,
         wasmGzip: 5000,
+        worldsBytes: 0,
         totalGzip: 0,
         manifestFound: true,
       },
@@ -489,6 +494,26 @@ describe("checkPhaseOneBudgets", () => {
     expect(violations.length).toBeGreaterThan(0);
     expect(violations.every((v) => v.severity === "phase-one")).toBe(true);
   });
+
+  it("applies the audio budget to audio entries, not the default entry budget", () => {
+    // 1024 > 512 (worldEntryDefaultBytes) and < 8192 (audioEntryBytes): must pass.
+    const entries = [mkEntry("assets/music.mp3", 1024)];
+    const ids = checkPhaseOneBudgets(makeReport([makeWorld({ entries })]), BUDGETS).map((v) => v.id);
+    expect(ids).toEqual([]);
+  });
+
+  it("flags an audio entry over the audio budget", () => {
+    const entries = [mkEntry("assets/music.mp3", BUDGETS.audioEntryBytes + 1)];
+    const ids = checkPhaseOneBudgets(makeReport([makeWorld({ entries })]), BUDGETS).map((v) => v.id);
+    expect(ids).toContain("world.entry:assets/music.mp3");
+  });
+
+  it("entryBudget: named ceiling, then audio, then default (shared by report + CLI)", () => {
+    expect(entryBudget(BUDGETS, "preview.png")).toBe(256);
+    expect(entryBudget(BUDGETS, "assets/Track.MP3")).toBe(BUDGETS.audioEntryBytes);
+    expect(entryBudget(BUDGETS, "assets/clip.opus")).toBe(BUDGETS.audioEntryBytes);
+    expect(entryBudget(BUDGETS, "assets/data.bin")).toBe(BUDGETS.worldEntryDefaultBytes);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -558,6 +583,19 @@ describe("measurePlayer", () => {
     ]);
     expect(p!.deferred.map((f) => f.rel)).toEqual(["assets/lazy-xyz.js"]);
     expect(p!.jsInitialGzip + p!.jsDeferredGzip).toBe(p!.jsGzip);
+  });
+
+  it("keeps bundled sample worlds out of the player dist total", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "wgif-dist-samples-"));
+    mkdirSync(path.join(dir, "assets"), { recursive: true });
+    mkdirSync(path.join(dir, "samples"), { recursive: true });
+    writeFileSync(path.join(dir, "assets", "index-abc.js"), "const a=1;".repeat(100));
+    const before = measurePlayer(dir)!;
+    writeFileSync(path.join(dir, "samples", "big.wgif"), new Uint8Array(5000).map((_, i) => (i * 7919) & 255));
+    const p = measurePlayer(dir)!;
+    expect(p.totalGzip).toBe(before.totalGzip);
+    expect(p.worldsBytes).toBe(5000);
+    expect(before.worldsBytes).toBe(0);
   });
 
   it('falls back to "all JS is initial" without a manifest', () => {

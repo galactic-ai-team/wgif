@@ -81,6 +81,75 @@ export interface MinigameDef {
   rules: ShootingRules;
 }
 
+/**
+ * A drivable vehicle: an `interactions[]` entry with `"type": "vehicle"` (the v0.1 schema leaves
+ * that array free-form; see docs/notes/vehicle-component.md for the proposed shape).
+ */
+export interface VehicleDef {
+  id: string;
+  /** The scene node that moves with the vehicle (its origin is the ground point under the body). */
+  node: string;
+  spawn: Vec3 | null;
+  yaw: number;
+  drive: { maxSpeed: number; reverseSpeed: number; accel: number; brake: number; maxSteer: number; wheelBase: number };
+  body: { radius: number; length: number };
+  /** Child nodes drawn as wheels: all spin, front ones also steer. */
+  wheels: { front: string[]; rear: string[]; radius: number };
+  camera: { distance: number; height: number };
+}
+
+/** Which part of the spectrum a reactive node follows. */
+export type AudioBand = 'bass' | 'mid' | 'treble' | 'energy';
+export const AUDIO_BANDS: readonly AudioBand[] = ['bass', 'mid', 'treble', 'energy'];
+
+/** A scene node that moves or glows with the music. */
+export interface AudioReact {
+  node: string;
+  band: AudioBand;
+  /** Scale factor at silence and at full level (applied on `axis`, or uniformly for "all"). */
+  scale: [number, number] | null;
+  axis: 'x' | 'y' | 'z' | 'all';
+  /** Extra emissive intensity at full level (0 = none). */
+  glow: number;
+}
+
+/**
+ * A music track packed in the world, with an optional audio-reactive visual: an
+ * `interactions[]` entry with `"type": "audio"` (see docs/notes/audio-component.md).
+ */
+export interface AudioDef {
+  id: string;
+  /** Path of the audio payload inside the .wgif (e.g. assets/track.mp3). */
+  file: string;
+  title: string | null;
+  artist: string | null;
+  loop: boolean;
+  /** Musical length of the loop, seconds; lets the player trim encoder padding for a gapless loop. */
+  loopSeconds: number | null;
+  volume: number;
+  /** The player's built-in visualizer around `center`, or null for none. */
+  visualizer: { center: Vec3; radius: number; bars: number; hue: number } | null;
+  react: AudioReact[];
+}
+
+/**
+ * A picture rebuilt in 3D (or hung as a flat screen) by the in-player creator: an
+ * `interactions[]` entry with `"type": "photo"` (see docs/notes/photo-component.md). The mesh is
+ * ordinary glTF; this entry only adds the framing and, for a GIF, the animation.
+ */
+export interface PhotoDef {
+  id: string;
+  /** Node whose material shows the picture (its baseColor and emissive maps get the frames). */
+  node: string;
+  /** Extra nodes showing the same picture (e.g. the back plate). */
+  alsoNodes: string[];
+  /** Orbit centre, and the eye the picture was "taken" from (the start view). */
+  focus: Vec3;
+  eye: Vec3 | null;
+  /** Animation: a JPEG/PNG sprite sheet, frames left to right then top to bottom. */
+  frames: { file: string; columns: number; rows: number; count: number; delaysMs: number[] } | null;
+}
+
 export interface Interactions {
   version: string;
   camera: CameraRules;
@@ -88,6 +157,9 @@ export interface Interactions {
   /** Node names that are solid. Null means the file does not say, so `extras.wgif.collider` hints apply. */
   staticColliders: string[] | null;
   minigames: MinigameDef[];
+  vehicles: VehicleDef[];
+  audio: AudioDef[];
+  photos: PhotoDef[];
   /**
    * Trigger features the file uses that this player cannot run (an `on.*` handler it has no
    * semantics for). They are never silently dropped: they become warnings, and a world that lists
@@ -122,7 +194,7 @@ const vec3 = (v: unknown): Vec3 | null => (isVec3(v) && v.every((n) => Math.abs(
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v.slice(0, MAX_ITEMS) : []);
 
 export function emptyInteractions(): Interactions {
-  return { version: PAYLOAD_VERSION, camera: { spawn: null, lookAt: null, firstPersonHeight: 1.7, bounds: null }, objects: [], staticColliders: null, minigames: [], unsupported: [] };
+  return { version: PAYLOAD_VERSION, camera: { spawn: null, lookAt: null, firstPersonHeight: 1.7, bounds: null }, objects: [], staticColliders: null, minigames: [], vehicles: [], audio: [], photos: [], unsupported: [] };
 }
 
 /** Clamps minigame rules to playable ranges. Used for files and for the edit panel alike. */
@@ -206,6 +278,86 @@ function parseObject(raw: unknown, warn: (m: string) => void, unsupported: (m: s
   return null;
 }
 
+const names = (v: unknown): string[] => list(v).map(str).filter((n): n is string => n !== null).slice(0, 16);
+
+function parseVehicle(raw: Json, warn: (m: string) => void): VehicleDef | null {
+  const vid = id(raw.id), node = str(raw.node);
+  if (!vid || !node) {
+    warn('a vehicle needs an id and a node, ignored');
+    return null;
+  }
+  const d = isJson(raw.drive) ? raw.drive : {}, b = isJson(raw.body) ? raw.body : {}, w = isJson(raw.wheels) ? raw.wheels : {}, c = isJson(raw.camera) ? raw.camera : {};
+  return {
+    id: vid,
+    node,
+    spawn: vec3(raw.spawn),
+    yaw: num(raw.yaw, 0, -100, 100),
+    drive: {
+      maxSpeed: num(d.maxSpeed, 16, 0.5, 80),
+      reverseSpeed: num(d.reverseSpeed, 5, 0, 40),
+      accel: num(d.accel, 7, 0.1, 60),
+      brake: num(d.brake, 16, 0.1, 100),
+      maxSteer: num(d.maxSteer, 0.55, 0.05, 1.2),
+      wheelBase: num(d.wheelBase, 2.6, 0.3, 20),
+    },
+    body: { radius: num(b.radius, 0.85, 0.1, 10), length: num(b.length, 4.2, 0.2, 40) },
+    wheels: { front: names(w.front), rear: names(w.rear), radius: num(w.radius, 0.34, 0.05, 5) },
+    camera: { distance: num(c.distance, 6.5, 1, 60), height: num(c.height, 2.4, 0.2, 30) },
+  };
+}
+
+const PAYLOAD_PATH = /^[A-Za-z0-9._/-]{1,200}$/;
+
+function parseAudio(raw: Json, warn: (m: string) => void): AudioDef | null {
+  const aid = id(raw.id), file = typeof raw.file === 'string' && PAYLOAD_PATH.test(raw.file) && !raw.file.includes('..') ? raw.file : null;
+  if (!aid || !file) {
+    warn('an audio track needs an id and a file inside the world, ignored');
+    return null;
+  }
+  const v = raw.visualizer;
+  const vis = v === false || v === null ? null : isJson(v) ? v : {};
+  const react: AudioReact[] = [];
+  for (const r of list(raw.react).slice(0, 64)) {
+    if (!isJson(r) || !str(r.node)) continue;
+    const band = AUDIO_BANDS.includes(r.band as AudioBand) ? (r.band as AudioBand) : 'energy';
+    const sc = Array.isArray(r.scale) && r.scale.length === 2 && r.scale.every((n) => typeof n === 'number' && Number.isFinite(n)) ? ([clamp(r.scale[0], 0, 20), clamp(r.scale[1], 0, 20)] as [number, number]) : null;
+    const axis = r.axis === 'x' || r.axis === 'y' || r.axis === 'z' ? r.axis : 'all';
+    react.push({ node: str(r.node)!, band, scale: sc, axis, glow: num(r.glow, 0, 0, 20) });
+  }
+  return {
+    id: aid,
+    file,
+    title: str(raw.title),
+    artist: str(raw.artist),
+    loop: raw.loop !== false,
+    loopSeconds: typeof raw.loopSeconds === 'number' && raw.loopSeconds > 0.1 && raw.loopSeconds < 3600 ? raw.loopSeconds : null,
+    volume: num(raw.volume, 0.8, 0, 1),
+    visualizer: vis
+      ? { center: vec3(vis.center) ?? [0, 2.4, 0], radius: num(vis.radius, 7, 1, 100), bars: Math.round(num(vis.bars, 96, 8, 256)), hue: num(vis.hue, 0.75, 0, 1) }
+      : null,
+    react,
+  };
+}
+
+function parsePhoto(raw: Json, warn: (m: string) => void): PhotoDef | null {
+  const pid = id(raw.id), node = str(raw.node), focus = vec3(raw.focus);
+  if (!pid || !node || !focus) {
+    warn('a photo needs an id, a node and a focus point, ignored');
+    return null;
+  }
+  let frames: PhotoDef['frames'] = null;
+  if (isJson(raw.frames)) {
+    const f = raw.frames;
+    const file = typeof f.file === 'string' && PAYLOAD_PATH.test(f.file) && !f.file.includes('..') ? f.file : null;
+    const columns = Math.round(num(f.columns, 0, 0, 64)), rows = Math.round(num(f.rows, 0, 0, 64));
+    const count = Math.min(Math.round(num(f.count, 0, 0, 4096)), columns * rows);
+    const delays = list(f.delaysMs).slice(0, count).map((d) => num(d, 100, 20, 60_000));
+    if (file && count >= 2) frames = { file, columns, rows, count, delaysMs: Array.from({ length: count }, (_, i) => delays[i] ?? 100) };
+    else warn(`photo "${pid}" has a frames entry without a file and at least 2 frames, shown still`);
+  }
+  return { id: pid, node, alsoNodes: list(raw.alsoNodes).map(str).filter((s): s is string => s !== null).slice(0, 16), focus, eye: vec3(raw.eye), frames };
+}
+
 /** Reads interactions.json. Pass the parsed JSON (or null/undefined when the world has none). */
 export function parseInteractions(raw: unknown): { interactions: Interactions; warnings: string[] } {
   const out = emptyInteractions();
@@ -247,9 +399,25 @@ export function parseInteractions(raw: unknown): { interactions: Interactions; w
     out.objects.push(obj);
   }
 
-  if (Array.isArray(raw.interactions) && raw.interactions.length > 0) {
-    unsupported(`interactions[] (${raw.interactions.length} free-form entr${raw.interactions.length === 1 ? 'y' : 'ies'}) has no defined behaviour in v0.1`);
+  let freeForm = 0;
+  for (const item of list(raw.interactions)) {
+    if (isJson(item) && item.type === 'vehicle') {
+      const v = parseVehicle(item, warn);
+      if (v && (seen.has(v.id) || out.vehicles.some((o) => o.id === v.id))) warn(`duplicate id "${v.id}" for a vehicle, ignored`);
+      else if (v) out.vehicles.push(v);
+    } else if (isJson(item) && item.type === 'audio') {
+      const a = parseAudio(item, warn);
+      if (a && (seen.has(a.id) || out.vehicles.some((o) => o.id === a.id) || out.audio.some((o) => o.id === a.id))) warn(`duplicate id "${a.id}" for an audio track, ignored`);
+      else if (a) out.audio.push(a);
+    } else if (isJson(item) && item.type === 'photo') {
+      const ph = parsePhoto(item, warn);
+      if (ph && out.photos.length > 0) warn(`only one photo per world is shown, "${ph.id}" ignored`);
+      else if (ph) out.photos.push(ph);
+    } else freeForm++;
   }
+  // A plain warning, not a trigger refusal: these entries are not trigger behaviour, and a world
+  // that requires interaction.trigger must not be refused because a newer player added a type.
+  if (freeForm > 0) warn(`interactions[] (${freeForm} free-form entr${freeForm === 1 ? 'y' : 'ies'}) has no defined behaviour in v0.1, ignored`);
 
   if (isJson(raw.colliders) && Array.isArray(raw.colliders.static)) {
     out.staticColliders = [...new Set(list(raw.colliders.static).map(str).filter((s): s is string => s !== null))];

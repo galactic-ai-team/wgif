@@ -1,7 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { packWgif, unpackWgif } from '@wgif/format';
 import { createNpcHookFromModel, loadModelFromWorld, type NpcAction, type NpcModel } from '@wgif/ai';
 import { describe, expect, it } from 'vitest';
-import { RebounderAgent, createRebounder } from '../src/ai.js';
+import { cellCenter } from '@wgif/ai';
+import { RebounderAgent, createRebounder, rebounderGeometry } from '../src/ai.js';
+import { DEFAULT_SLOT, createMemoryApi, memorySaveStore, type SaveWorld } from '../src/memory.js';
 import { BallReturnAgent } from '../src/sim/agents.js';
 import { GRAVITY } from '../src/sim/ball.js';
 import { MAX_SHOT_SPEED, MIN_SHOT_SPEED, type RuntimeEvent, type WorldRuntime } from '../src/sim/runtime.js';
@@ -77,6 +81,22 @@ async function tipOff(runtime: WorldRuntime, npc: RebounderAgent): Promise<void>
 }
 
 describe('rebounder NPC (the court model through @wgif/ai)', () => {
+  it('reads its geometry from the rules model, and a learned home overrides the declared one', async () => {
+    const opened = await open();
+    const world = opened.doc.world;
+    const geo = rebounderGeometry(world);
+    expect(geo.home).toEqual([0, 0, 6]);
+    expect(geo.pickupRadius).toBe(0.45);
+    expect(geo.bounds).toEqual({ min: [-17, 0, -10], max: [17, 0, 10] });
+    const declared = await createRebounder(world);
+    if (!declared) throw new Error('the court has no rebounder');
+    expect(declared.body.position).toEqual([0, 0, 6]);
+    // A learned home (from the memory) moves where the NPC waits, not how the model thinks.
+    const learned = await createRebounder(world, { home: [-6, 0, -4] });
+    if (!learned) throw new Error('the court has no rebounder');
+    expect(learned.body.position).toEqual([-6, 0, -4]);
+  });
+
   it('loads the rules model at its declared rate', async () => {
     const { npc } = await courtWithNpc();
     expect(npc.info).toMatchObject({ runtime: 'rules', usedFallback: false, tickHz: 10 });
@@ -182,6 +202,84 @@ describe('rebounder NPC (the court model through @wgif/ai)', () => {
     expect(calls).toBeLessThanOrEqual(11);
   });
 
+  it('never steps the model faster than its declared rate (SPEC §6), at 10 Hz and at a rate that does not divide the tick', async () => {
+    for (const tickHz of [10, 7]) {
+      const opened = await open();
+      const { runtime } = opened;
+      const loaded = await loadModelFromWorld(opened.doc.world, 'rebounder');
+      const times: number[] = [];
+      const inner = loaded.model;
+      const model: NpcModel = {
+        id: inner.id,
+        runtime: inner.runtime,
+        descriptor: inner.descriptor,
+        get state() {
+          return inner.state;
+        },
+        reset: () => inner.reset(),
+        update: (obs, dt) => {
+          times.push(runtime.time);
+          return inner.update(obs, dt);
+        },
+      };
+      const npc = new RebounderAgent(createNpcHookFromModel(model, tickHz), HOME);
+      runtime.setAgent('ball-return');
+      runtime.setAgent(npc);
+      for (let i = 0; i < 600; i++) await frame(runtime, npc); // ten simulated seconds at 60 fps
+      const gaps = times.slice(1).map((t, i) => t - times[i]!);
+      // Before the fix a step every ~1.3 s was followed by another one 1/60 s later.
+      expect(Math.min(...gaps)).toBeGreaterThanOrEqual(1 / tickHz - 1e-9);
+      expect(times.length).toBeLessThanOrEqual(Math.floor(runtime.time * tickHz) + 1);
+      // ...and it is not starved either: one step per period, rounded up to whole ticks.
+      expect(times.length).toBeGreaterThanOrEqual(Math.floor(runtime.time / (Math.ceil(120 / tickHz) / 120)) - 1);
+    }
+  });
+
+  it('never steps the rooftop rebounder faster than its declared rate (SPEC §6)', async () => {
+    // The rooftop rebounder is rules-only (no ONNX clone) at the same 10 Hz, and the adapter reads
+    // hook.tickHz, so the same bound holds — but the model is different, so prove it on the
+    // rooftop's model rather than assuming the court test covers it. The rooftop's own GLB cannot
+    // be parsed in Node (its sky photo needs a browser image loader), so the test runs the
+    // rooftop's rules file and descriptor on the court's scene, which parses here; the stepping
+    // rate depends on the model, not the scene.
+    const rooftopRules = new Uint8Array(readFileSync(fileURLToPath(new URL('../../../examples/worlds/models/rooftop-rebounder.rules.json', import.meta.url))));
+    const world = await unpackWgif(courtBytes());
+    world.manifest.models = [{
+      id: 'rebounder-rules', path: 'models/rebounder.rules.json', runtime: 'rules', purpose: 'rebounder',
+      version: '0.1.0', tickHz: 10, deterministic: true, seed: 7, license: 'CC-BY-4.0', sizeBytesMax: 65536,
+    }];
+    const bytes = await packWgif(world.manifest, { ...world.files, 'models/rebounder.rules.json': rooftopRules });
+    const opened = await open(bytes);
+    const { runtime } = opened;
+    const loaded = await loadModelFromWorld(opened.doc.world, 'rebounder');
+    expect(loaded.runtime).toBe('rules');
+    expect(loaded.tickHz).toBe(10);
+    const times: number[] = [];
+    const inner = loaded.model;
+    const model: NpcModel = {
+      id: inner.id,
+      runtime: inner.runtime,
+      descriptor: inner.descriptor,
+      get state() {
+        return inner.state;
+      },
+      reset: () => inner.reset(),
+      update: (obs, dt) => {
+        times.push(runtime.time);
+        return inner.update(obs, dt);
+      },
+    };
+    // The rooftop rules twin's home (far corner from the rim), not the court's.
+    const npc = new RebounderAgent(createNpcHookFromModel(model, 10), [-6, 0, 6]);
+    runtime.setAgent('ball-return');
+    runtime.setAgent(npc);
+    for (let i = 0; i < 600; i++) await frame(runtime, npc); // ten simulated seconds at 60 fps
+    const gaps = times.slice(1).map((t, i) => t - times[i]!);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(1 / 10 - 1e-9);
+    expect(times.length).toBeLessThanOrEqual(Math.floor(runtime.time * 10) + 1);
+    expect(times.length).toBeGreaterThanOrEqual(Math.floor(runtime.time / (Math.ceil(120 / 10) / 120)) - 1);
+  });
+
   it('plays the same rebound the same way every time', async () => {
     const play = async () => {
       const { runtime, npc } = await courtWithNpc();
@@ -241,6 +339,17 @@ describe('rebounder NPC on the ONNX model (opt-in, ?npc=onnx)', () => {
     opened.runtime.setAgent(npc);
     return { ...opened, npc };
   }
+
+  it('the court ONNX model passes the graph check, so it loads as onnx (not its rules fallback)', async () => {
+    // 8221ec0 validates the graph and I/O against the descriptor before the JS MLP runs it.
+    // The court model is the one file that must pass: if its graph were refused, the loader
+    // would fall back to rules and this would read 'rules' with usedFallback true.
+    const opened = await open();
+    const loaded = await loadModelFromWorld(opened.doc.world, 'rebounder', { preferRuntime: 'onnx' });
+    expect(loaded.runtime).toBe('onnx');
+    expect(loaded.usedFallback).toBe(false);
+    expect(loaded.model.descriptor.id).toBe('rebounder-mlp');
+  });
 
   it('fetches a missed shot and passes it back on the ONNX model', async () => {
     const { runtime, npc } = await courtWithNpcOnnx();
@@ -309,5 +418,109 @@ describe('rebounder NPC on the ONNX model (opt-in, ?npc=onnx)', () => {
     expect(states).toContain('carry');
     expect(states).toContain('pass');
     expect(seconds).toBeLessThan(7);
+  });
+});
+
+describe('WGIF Memory wiring (SPEC §10): shots reach the memory, and a save round-trips', () => {
+  /** The main.ts onFrame logic, in miniature: poll the ball's shot state until its outcome is known, then record it once. A shot the NPC picks up is cleared by the runtime, so the in-flight shot's origin is remembered and a clear without scoring counts as a miss. */
+  async function playShot(runtime: WorldRuntime, npc: RebounderAgent, memory: ReturnType<typeof createMemoryApi>): Promise<'make' | 'miss'> {
+    let recorded: 'make' | 'miss' | null = null;
+    let pending: { releasedAt: number; from: Vec3 } | null = null;
+    const t0 = runtime.time;
+    while (runtime.time - t0 < 15) {
+      await frame(runtime, npc);
+      const ballId = runtime.shootout?.def.ball ?? runtime.objects.keys().next().value;
+      const ball = ballId ? runtime.objects.get(ballId) : undefined;
+      const shot = ballId ? runtime.shotState(ballId) : null;
+      if (shot) {
+        if (shot.scored) {
+          recorded = 'make';
+          memory.recordShot('make', shot.from, null);
+          break;
+        } else if (shot.done) {
+          recorded = 'miss';
+          memory.recordShot('miss', shot.from, ball ? [...ball.body.pos] : null);
+          break;
+        } else {
+          if (pending && pending.releasedAt !== shot.releasedAt) {
+            recorded = 'miss';
+            memory.recordShot('miss', pending.from, null);
+            break;
+          }
+          pending = { releasedAt: shot.releasedAt, from: shot.from };
+        }
+      } else if (!shot && pending) {
+        const from = pending.from;
+        recorded = 'miss';
+        memory.recordShot('miss', from, ball ? [...ball.body.pos] : null);
+        break;
+      }
+    }
+    if (!recorded) throw new Error('the shot never resolved');
+    return recorded;
+  }
+
+  it('records a make and a miss, and the learned home moves toward the miss', async () => {
+    const { runtime, npc, doc } = await courtWithNpc();
+    const geo = rebounderGeometry(doc.world);
+    const memory = createMemoryApi(7, geo.bounds);
+    await tipOff(runtime, npc);
+    // A make from the free-throw line.
+    runtime.shoot(aim(runtime, FREE_THROW, HOME));
+    expect(await playShot(runtime, npc, memory)).toBe('make');
+    expect(memory.memory.makes).toBe(1);
+    expect(memory.memory.misses).toBe(0);
+    expect(memory.player).toEqual({ makes: 1, attempts: 1 });
+    // Wait for the ball to be back in hand before shooting again.
+    await untilReturned(runtime, npc);
+    // A miss from the corner: the NPC learns where it lands.
+    runtime.player.spawn([9, 1.7, -4], HOME);
+    runtime.shoot(aim(runtime, [9, 1.7, -4], HOME, 0.85));
+    expect(await playShot(runtime, npc, memory)).toBe('miss');
+    expect(memory.memory.makes).toBe(1);
+    expect(memory.memory.misses).toBe(1);
+    expect(memory.player).toEqual({ makes: 1, attempts: 2 });
+    const learned = memory.learnedHome([0, 0, 6]);
+    // The home moved (one miss is enough to pull it), and it moved towards where the miss was
+    // recorded — the ball bounced/rolled before the NPC picked it up, so the direction is the
+    // recorded landing spot's, not the shot's origin. The centroid is computed from the miss
+    // heatmap itself, so the check holds wherever the ball ended up.
+    expect(learned).not.toEqual([0, 0, 6]);
+    const missCells = memory.memory.missHeat.map((n, i) => ({ n, i })).filter((c) => c.n > 0);
+    expect(missCells).toHaveLength(1);
+    const centroid = cellCenter(missCells[0]?.i ?? 0, geo.bounds);
+    const dist = (a: Vec3, b: Vec3): number => Math.hypot(a[0] - b[0], a[2] - b[2]);
+    expect(dist(learned, centroid)).toBeLessThan(dist([0, 0, 6], centroid));
+  });
+
+  it('a save round-trips through the store and restores the memory, scores and player progress', async () => {
+    const { runtime, npc, doc } = await courtWithNpc();
+    const geo = rebounderGeometry(doc.world);
+    const memory = createMemoryApi(7, geo.bounds);
+    await tipOff(runtime, npc);
+    runtime.shoot(aim(runtime, FREE_THROW, HOME));
+    await playShot(runtime, npc, memory);
+    // The game's scores, as main.ts reads them from the runtime snapshot (keyed by the minigame id).
+    const gameId = runtime.shootout?.id ?? 'shootout';
+    memory.setScores({ [`${gameId}.highScore`]: 12, [`${gameId}.plays`]: 3 });
+    const saveWorld: SaveWorld = { hash: doc.signingHash, id: doc.world.manifest.id, layers: [] };
+    const store = memorySaveStore();
+    const json = memory.onClose(saveWorld);
+    expect(json).not.toBeNull();
+    await store.put(saveWorld.hash, DEFAULT_SLOT, json as string);
+    expect(await store.list(saveWorld.hash)).toEqual([DEFAULT_SLOT]);
+
+    const fresh = createMemoryApi(7, geo.bounds);
+    const restored = fresh.onOpen(await store.get(saveWorld.hash, DEFAULT_SLOT), saveWorld);
+    expect(restored).toEqual({ ok: true, layersChanged: false, scores: { [`${gameId}.highScore`]: 12, [`${gameId}.plays`]: 3 }, player: { makes: 1, attempts: 1 } });
+    expect(fresh.memory).toEqual(memory.memory);
+    expect(fresh.scores).toEqual({ [`${gameId}.highScore`]: 12, [`${gameId}.plays`]: 3 });
+    // The restored scores go back into a live Shootout (what main.ts does after mount).
+    const game = runtime.shootout;
+    if (!game) throw new Error('no shootout');
+    const scores = fresh.scores;
+    const high = scores[`${game.id}.highScore`];
+    if (typeof high === 'number') game.highScore = high;
+    expect(game.highScore).toBe(12);
   });
 });
