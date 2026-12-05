@@ -31,7 +31,10 @@ interface SaveRecord {
   slot: string;
   /** The raw JSON, exactly as put. The store never rewrites it. */
   json: string;
-  /** UTF-8 byte length, cached so the per-world total does not re-encode on every put. */
+  /** UTF-8 byte length, cached for display / cheap reads. The per-world cap
+   * does NOT trust it (see put): the cap recomputes each record's size from
+   * its stored JSON, so a record written by a future path that sets `bytes`
+   * wrong cannot weaken the cap. */
   bytes: number;
 }
 
@@ -111,7 +114,14 @@ export class IndexedDBStore implements SaveStore {
         try {
           const records = existing.result as SaveRecord[];
           let total = 0;
-          for (const r of records) if (r.slot !== slot) total += r.bytes;
+          // The cap is a security boundary, so it is computed from the
+          // stored JSON itself, not the cached `bytes` field: a future
+          // writer (a migration, a bulk import) could write a record with
+          // a wrong or missing `bytes`, and trusting it would let a world
+          // exceed the cap. Re-encoding is cheap here (at most ~256 KiB
+          // across the world's slots) and the check runs once per put.
+          for (const r of records)
+            if (r.slot !== slot) total += new TextEncoder().encode(r.json).length;
           if (total + bytes > SAVE_WORLD_BYTES) {
             failure = new Error('saving this would push the world over the 256 KiB total cap');
             return; // no put; the transaction commits empty and oncomplete rejects
