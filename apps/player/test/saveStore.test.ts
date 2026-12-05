@@ -6,8 +6,18 @@ import { memorySaveStore, SAVE_SLOT_BYTES, type SaveStore, type SaveWorld } from
 // not installed, the IndexedDB-specific tests skip cleanly (so the patch
 // does not strictly require the devDependency to land).
 const idbAvailable = await (async () => {
+  // Fast path: already available (a test setup file installed it, or the
+  // browser always has it).
+  if (typeof indexedDB !== 'undefined') return true;
+  // A computed specifier, not a literal: fake-indexeddb's package.json
+  // "exports" does not expose the ./auto subpath's types under
+  // moduleResolution "Bundler", so a literal import is a TS7016 error
+  // here. A non-literal specifier is unresolved at compile time and
+  // needs no type, and the try/catch below handles a missing package
+  // the same way as any other load failure.
+  const specifier: string = 'fake-indexeddb/auto';
   try {
-    await import('fake-indexeddb/auto');
+    await import(/* @vite-ignore */ specifier);
     return typeof indexedDB !== 'undefined';
   } catch {
     return false;
