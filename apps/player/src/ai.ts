@@ -206,13 +206,46 @@ export class RebounderAgent implements WorldAgent {
 }
 
 /**
+ * The rebounder's geometry, from the rules model (which every rebounder has, as itself or as its
+ * fallback): where it waits, how close it must get to pick the ball up, and the playable bounds
+ * the memory's heatmaps are drawn over. The caller passes the home through `createRebounder`'s
+ * `home` option when the memory has learned a better one; otherwise this declared home is used.
+ */
+export interface RebounderGeometry {
+  home: Vec3;
+  pickupRadius: number;
+  bounds: { min: Vec3; max: Vec3 };
+}
+
+export function rebounderGeometry(world: WgifWorld): RebounderGeometry {
+  let home: Vec3 = DEFAULT_HOME, pickup = DEFAULT_PICKUP_RADIUS;
+  let bounds: { min: Vec3; max: Vec3 } = { min: [-17, 0, -10], max: [17, 0, 10] };
+  const models = findModels(world, REBOUNDER_ROLE);
+  const twin = models.find((m) => m.runtime === 'rules');
+  const bytes = twin ? world.files[twin.path] : undefined;
+  if (bytes) {
+    try {
+      const { params, court } = parseRulesModel(bytes);
+      if (Array.isArray(params.home)) home = params.home;
+      if (typeof params.pickupRadius === 'number' && params.pickupRadius > 0) pickup = params.pickupRadius;
+      if (court?.bounds) bounds = court.bounds;
+    } catch {
+      // keep the defaults
+    }
+  }
+  return { home, pickupRadius: pickup, bounds };
+}
+
+/**
  * Loads the world's rebounder through @wgif/ai's hook and wraps it as an agent. Returns null when
  * the world has no usable rebounder; the world is still fully playable (the runtime's built-in
  * ball return covers the Shootout). With `preferOnnx`, the ONNX clone drives the NPC when it
  * loads (the JS MLP evaluator, no WASM); the rules twin stays the fallback on any load or
- * evaluation failure, and the default stays rules-first.
+ * evaluation failure, and the default stays rules-first. With `home`, the NPC waits at that spot
+ * instead of the rules model's declared home (the memory's learned home, when one has been
+ * restored).
  */
-export async function createRebounder(world: WgifWorld, opts: { preferOnnx?: boolean } = {}): Promise<RebounderAgent | null> {
+export async function createRebounder(world: WgifWorld, opts: { preferOnnx?: boolean; home?: Vec3 } = {}): Promise<RebounderAgent | null> {
   const models = findModels(world, REBOUNDER_ROLE);
   if (models.length === 0) return null;
   let hook: NpcHook;
@@ -221,20 +254,8 @@ export async function createRebounder(world: WgifWorld, opts: { preferOnnx?: boo
   } catch {
     return null;
   }
-  // Home and pickup reach come from the rules model, which every rebounder has (as itself or as its fallback).
-  let home: Vec3 = DEFAULT_HOME, pickup = DEFAULT_PICKUP_RADIUS;
-  const twin = models.find((m) => m.runtime === 'rules');
-  const bytes = twin ? world.files[twin.path] : undefined;
-  if (bytes) {
-    try {
-      const { params } = parseRulesModel(bytes);
-      if (Array.isArray(params.home)) home = params.home;
-      if (typeof params.pickupRadius === 'number' && params.pickupRadius > 0) pickup = params.pickupRadius;
-    } catch {
-      // keep the defaults
-    }
-  }
-  return new RebounderAgent(hook, home, pickup);
+  const { home, pickupRadius } = rebounderGeometry(world);
+  return new RebounderAgent(hook, opts.home ?? home, pickupRadius);
 }
 
 /**

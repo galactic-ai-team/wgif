@@ -1,4 +1,5 @@
-import { createRebounder, reboundSpot, type RebounderAgent } from './ai.js';
+import { findModels } from '@wgif/ai';
+import { createRebounder, reboundSpot, rebounderGeometry, type RebounderAgent } from './ai.js';
 import { Sfx } from './audio.js';
 import { PlayerControls } from './controls.js';
 import { DriveControls } from './driveControls.js';
@@ -6,6 +7,7 @@ import { EditSession, isLayerOp } from './edit.js';
 import { exportWorld, slug, type ExportResult } from './exporter.js';
 import { Hud } from './hud.js';
 import { mergeState, sanitizeRules, type GameState } from './interactions.js';
+import { buildSaveWorld, createMemoryApi, DEFAULT_SLOT, exportSave, importSave, openSaveStore, type MemoryApi, type SaveStore, type SaveWorld } from './memory.js';
 import {
   MAX_REMOTE_BYTES, SHARE_CACHE, SHARE_KEY, TooLargeError, WGIF_MEDIA_TYPE, imageNameFor, isAppleMobile, isAndroid, nameFromUrl, notAWorld, pickerAccept, previewFits, readCapped, readSrcParam,
 } from './opening.js';
@@ -41,6 +43,10 @@ interface Session {
   saver: WorldSaver;
   edits: EditSession;
   npc: RebounderAgent | null;
+  /** The WGIF Memory API for this world (null when it has no rebounder). Its save lives in `saveStore`. */
+  memory: MemoryApi | null;
+  /** The world the memory's save binds to (the §10 base hash, the manifest id, the layers at open). */
+  saveWorld: SaveWorld | null;
   /** Names of thin props (rims), for the sound of a bounce. */
   props: Set<string>;
   warnings: string[];
@@ -67,8 +73,14 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 const hud = new Hud();
 const sfx = new Sfx();
 const store = openStateStore();
+/** Where §10 saves live (in-memory for now; Dee's IndexedDB store plugs in behind the same interface). */
+const saveStorePromise: Promise<SaveStore> = openSaveStore();
 let viewer: WorldViewer | null = null;
 let session: Session | null = null;
+/** `releasedAt` of the last shot recorded into the memory, so a resolved shot is counted once. */
+let lastRecordedShotAt: number | null = null;
+/** The shot in flight (released, not yet recorded): its release time and origin. A shot that is picked up, placed or superseded without scoring is a miss. */
+let pendingShot: { releasedAt: number; from: Vec3 } | null = null;
 let editing = false;
 let previewUrl: string | null = null;
 /** The preview shown for a world that could not be opened. */
@@ -184,6 +196,9 @@ function syncButtons(): void {
   $<HTMLButtonElement>('ed-undo').disabled = !session.edits.canUndo;
   $<HTMLButtonElement>('ed-discard').disabled = !session.edits.dirty;
   $<HTMLButtonElement>('export').disabled = doc.policy.via === 'layer' && count === 0;
+  // A save only exists for a world with a memory (a rebounder); without one there is nothing to share.
+  $('export-save').hidden = !session.memory;
+  $('import-save').hidden = !session.memory;
 }
 
 function renderInfo(): void {
@@ -382,6 +397,39 @@ async function setupMusic(owner: Session, view: WorldDocument, ticket: number): 
   }
 }
 
+/** The game's scores as the Memory API's flat named counters: `<minigame>.highScore`, `<minigame>.plays`. */
+function flattenScores(state: GameState): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [id, m] of Object.entries(state.minigames)) {
+    out[`${id}.highScore`] = m.highScore;
+    out[`${id}.plays`] = m.plays;
+  }
+  return out;
+}
+
+/** Puts the restored scores back into the live Shootout (its high score and plays), so a restored world shows them. */
+function applyScores(scores: Record<string, number>): void {
+  const game = viewer?.runtime?.shootout;
+  if (!game) return;
+  const high = scores[`${game.id}.highScore`];
+  const plays = scores[`${game.id}.plays`];
+  if (typeof high === 'number' && Number.isFinite(high) && high > game.highScore) game.highScore = high;
+  if (typeof plays === 'number' && Number.isFinite(plays) && plays > game.plays) game.plays = plays;
+}
+
+/** Persists this world's memory (the §10 save) when it changed. A failure is a warning, never a crash: the world keeps playing. */
+async function saveMemory(s: Session | null): Promise<void> {
+  if (!s?.memory || !s.saveWorld) return;
+  const json = s.memory.onClose(s.saveWorld);
+  if (json === null) return;
+  try {
+    const store = await saveStorePromise;
+    await store.put(s.saveWorld.hash, DEFAULT_SLOT, json);
+  } catch (e) {
+    console.warn('WGIF Player: the memory save could not be stored', e);
+  }
+}
+
 async function openBytes(bytes: Uint8Array, name: string): Promise<void> {
   const bad = notAWorld(bytes, name);
   if (bad) {
@@ -395,9 +443,28 @@ async function openBytes(bytes: Uint8Array, name: string): Promise<void> {
     const doc = await loadDocument(world);
     if (request !== openRequest) return;
     await session?.saver.flush();
+    await saveMemory(session);
     const saver = new WorldSaver(await store, doc.saveKey, { worldId: world.manifest.id, signingHash: doc.signingHash, title: world.manifest.title });
     const saved = await saver.load();
-    const npc = await createRebounder(world, { preferOnnx: npcOnnx });
+    // WGIF Memory (§10): the save binds to the base world (the signing hash, which excludes
+    // layers) and records the layers it was made with, so a layer change warns instead of erasing.
+    // A layer without a file entry is malformed, so buildSaveWorld throws instead of inventing
+    // a hash for it (the open fails, fail-closed, rather than two worlds comparing equal).
+    const saveWorld = buildSaveWorld(doc.signingHash, world.manifest.id, doc.layers, world.manifest.files);
+    const hasRebounder = findModels(world, 'rebounder').length > 0;
+    const geo = rebounderGeometry(world);
+    const memory = hasRebounder ? createMemoryApi(7, geo.bounds) : null;
+    const memoryWarnings: string[] = [];
+    let restoredScores: Record<string, number> = {};
+    if (memory) {
+      const saveStore = await saveStorePromise;
+      const savedJson = await saveStore.get(saveWorld.hash, DEFAULT_SLOT).catch(() => null);
+      const restored = memory.onOpen(savedJson, saveWorld);
+      if (!restored.ok) memoryWarnings.push(`memory: the saved progress could not be used (${restored.reason}); starting fresh`);
+      else if (restored.layersChanged) memoryWarnings.push('memory: the layers changed since the save, so the saved positions may not match this copy');
+      else restoredScores = restored.scores;
+    }
+    const npc = await createRebounder(world, { preferOnnx: npcOnnx, ...(memory ? { home: memory.learnedHome(geo.home) } : {}) });
     if (request !== openRequest) return;
     try {
       viewer ??= new WorldViewer(stage, controls);
@@ -408,11 +475,21 @@ async function openBytes(bytes: Uint8Array, name: string): Promise<void> {
     viewer.hooks.onFrame = onFrame;
     if (editing) setEditing(false);
     hud.hideResult();
-    const next: Session = { doc, saver, edits: new EditSession(), npc, props: new Set(), warnings: [], lastExport: null };
+    const next: Session = { doc, saver, edits: new EditSession(), npc, memory, saveWorld, props: new Set(), warnings: [...memoryWarnings], lastExport: null };
+    // A new world's clock starts at 0, so a shot here could share a `releasedAt` with one from
+    // the last world: forget which shots were recorded, or the first one would be skipped.
+    lastRecordedShotAt = null;
+    pendingShot = null;
     // Unsaved edits from last time come back, but only on the exact version they were made on.
     const draft = doc.policy.canEdit && draftFits(saved?.draft, layerIds(doc)) ? saved?.draft : undefined;
     if (draft) next.edits.restore(draft.ops);
     if (!(await mount(next, draft ? withEdits(doc, next.edits.ops) : doc, mergeState(doc.initialState, saved?.state)))) return;
+    // The §10 save's scores are the authoritative ones: they override the local save's, so a
+    // restored world shows the high score and plays from the save.
+    if (Object.keys(restoredScores).length > 0) {
+      applyScores(restoredScores);
+      renderGame();
+    }
     $('empty').hidden = true;
     $('refused').hidden = true;
     applyControls();
@@ -497,6 +574,42 @@ let lastPhase = '';
 function onFrame(rt: WorldRuntime, events: RuntimeEvent[], dt: number): void {
   hud.frame(rt, viewer?.mode ?? 'orbit', { touch: controls.touch, editing });
   for (const e of events) onEvent(rt, e);
+  // A shot is recorded into the memory once its outcome is known. A make is known the moment the
+  // ball goes through the rim (`scored`); a miss is known when the shot resolves without scoring
+  // (`done`), or when the shot is cleared without scoring — the runtime clears a shot when the
+  // ball is picked up, placed or reset, so a miss the NPC fetches is caught here, not by `done`
+  // (a carried ball skips the runtime's resolve step). The in-flight shot's origin is remembered
+  // because the clear also drops it. `releasedAt` keeps a recorded shot from being counted twice.
+  if (session?.memory) {
+    const ballId = rt.shootout?.def.ball ?? rt.objects.keys().next().value;
+    const ball = ballId ? rt.objects.get(ballId) : undefined;
+    const shot = ballId ? rt.shotState(ballId) : null;
+    const mem = session.memory;
+    if (shot && shot.releasedAt !== lastRecordedShotAt) {
+      if (shot.scored) {
+        lastRecordedShotAt = shot.releasedAt;
+        pendingShot = null;
+        mem.recordShot('make', shot.from, null);
+      } else if (shot.done) {
+        lastRecordedShotAt = shot.releasedAt;
+        pendingShot = null;
+        mem.recordShot('miss', shot.from, ball ? [...ball.body.pos] : null);
+      } else {
+        // In flight. If a previous shot was superseded by this one without scoring, it missed.
+        if (pendingShot && pendingShot.releasedAt !== shot.releasedAt) {
+          lastRecordedShotAt = pendingShot.releasedAt;
+          mem.recordShot('miss', pendingShot.from, null);
+        }
+        pendingShot = { releasedAt: shot.releasedAt, from: shot.from };
+      }
+    } else if (!shot && pendingShot && pendingShot.releasedAt !== lastRecordedShotAt) {
+      // Cleared (picked up, placed, or reset) without scoring: a miss, where the ball is now.
+      lastRecordedShotAt = pendingShot.releasedAt;
+      const from = pendingShot.from;
+      pendingShot = null;
+      mem.recordShot('miss', from, ball ? [...ball.body.pos] : null);
+    }
+  }
   const phase = rt.shootout?.phase ?? '';
   if (phase !== lastPhase) {
     lastPhase = phase;
@@ -531,6 +644,8 @@ function onEvent(rt: WorldRuntime, e: RuntimeEvent): void {
     hud.banner(e.counted ? `+${e.points}${e.swish ? ' Swish!' : e.three ? ' From downtown!' : ''}` : e.swish ? 'Swish!' : 'Bucket!');
   } else if (e.type === 'state') {
     session?.saver.schedule(rt.snapshot());
+    // The memory's scores follow the game state (high score, plays), so the §10 save stays current.
+    if (session?.memory) session.memory.setScores(flattenScores(rt.snapshot()));
     renderGame();
   } else if (e.type === 'shootout') {
     const s = e.signal;
@@ -547,6 +662,9 @@ function onEvent(rt: WorldRuntime, e: RuntimeEvent): void {
       sfx.buzzer();
     } else if (s.kind === 'over') {
       hud.showResult(s.result);
+      // The game is over and the scores are final: a checkpoint save, so a close now keeps them.
+      if (session?.memory) session.memory.setScores(flattenScores(rt.snapshot()));
+      void saveMemory(session);
       if (document.pointerLockElement) document.exitPointerLock();
     }
   }
@@ -713,12 +831,74 @@ $('reopen').addEventListener('click', () => {
 $('forget').addEventListener('click', async () => {
   if (!session || !confirm('Erase the high score and saved ball position for this world on this device?')) return;
   await session.saver.clear();
+  // The §10 save goes too: the slot is deleted and the memory starts fresh.
+  if (session.saveWorld) {
+    const store = await saveStorePromise;
+    await store.delete(session.saveWorld.hash, DEFAULT_SLOT).catch(() => undefined);
+  }
+  session.memory?.reset();
   session.edits.clear();
   viewer?.runtime?.stopShootout();
   if (!(await mount(session, session.doc, session.doc.initialState))) return;
   syncButtons();
   renderGame();
   notify('Progress for this world was reset.');
+});
+
+// ---- the §10 save, shared as a file ---------------------------------------------------------------
+// Export: the current memory, scores and player progress as a `.wgif-save` file (data only, never
+// code), under the §10 filename. The local slot is updated too, so the exported file and the
+// saved copy agree.
+$('export-save').addEventListener('click', async () => {
+  if (!session?.memory || !session.saveWorld) return;
+  const exported = exportSave(session.memory, session.saveWorld, session.doc.world.manifest.title);
+  try {
+    const store = await saveStorePromise;
+    await store.put(session.saveWorld.hash, DEFAULT_SLOT, exported.json);
+  } catch (e) {
+    console.warn('WGIF Player: the exported save could not be stored locally', e);
+  }
+  await shareOrDownload(new File([exported.bytes as Uint8Array<ArrayBuffer>], exported.fileName, { type: 'application/json' }), exported.bytes, 'application/json');
+  notify(`Exported ${exported.fileName}. Share it to give someone your evolved copy.`);
+});
+
+// Import: a `.wgif-save` file picked from the device. The bytes are validated (byte cap, then the
+// envelope, then the full document) before anything is stored or applied; a rejected file changes
+// nothing. A save that matches this world replaces the local slot and restores into the game.
+$('import-save').addEventListener('click', () => {
+  if (!session?.memory || !session.saveWorld) return;
+  $<HTMLInputElement>('import-save-file').click();
+});
+
+$('import-save-file').addEventListener('change', async () => {
+  const input = $<HTMLInputElement>('import-save-file');
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file || !session?.memory || !session.saveWorld) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const imported = importSave(bytes, session.saveWorld.hash);
+  if (!imported.ok) {
+    showError(`That save could not be imported: ${imported.reason}. Nothing was changed.`);
+    return;
+  }
+  const restored = session.memory.onOpen(imported.json, session.saveWorld);
+  if (!restored.ok) {
+    showError(`That save could not be used: ${restored.reason}. Nothing was changed.`);
+    return;
+  }
+  try {
+    const store = await saveStorePromise;
+    await store.put(session.saveWorld.hash, DEFAULT_SLOT, imported.json);
+  } catch (e) {
+    console.warn('WGIF Player: the imported save could not be stored locally', e);
+    notify(`Imported ${file.name}, but it could not be stored on this device — it will be saved again when something changes.`);
+    return;
+  }
+  if (Object.keys(restored.scores).length > 0) {
+    applyScores(restored.scores);
+    renderGame();
+  }
+  notify(`Imported ${file.name}. This copy now plays from the shared save.`);
 });
 
 // ---- files in and out ----------------------------------------------------------------------------
@@ -890,7 +1070,10 @@ $('create').addEventListener('click', () => openCreator());
 $('create-empty').addEventListener('click', () => openCreator());
 
 // Saves are written a moment after a change; make sure the last one lands before the page goes away.
-const flush = (): void => void session?.saver.flush();
+const flush = (): void => {
+  void session?.saver.flush();
+  void saveMemory(session);
+};
 window.addEventListener('pagehide', flush);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') flush();

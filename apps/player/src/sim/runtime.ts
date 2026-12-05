@@ -269,6 +269,17 @@ export class WorldRuntime {
     return this.tracked;
   }
 
+  /**
+   * The shot in flight for an object, if any: where it left the shooter's hands, whether it
+   * scored, and whether it has resolved (scored, grounded, caught, or timed out). The player
+   * (main.ts) reads this to record each shot into the memory; the same information is already
+   * exposed to agents through the object view.
+   */
+  shotState(id: string): { releasedAt: number; from: Vec3; scored: boolean; done: boolean } | null {
+    const shot = this.tracked.get(id)?.shot;
+    return shot ? { releasedAt: shot.releasedAt, from: [...shot.from], scored: shot.scoredAt !== null, done: shot.done } : null;
+  }
+
   /** Advances the world by a frame's worth of real time. Returns the number of fixed ticks it ran. */
   update(dt: number, input: PlayerInput): number {
     const step = clamp(dt, 0, 0.1);
